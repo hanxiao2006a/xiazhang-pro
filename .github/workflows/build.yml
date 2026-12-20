@@ -20,12 +20,11 @@ jobs:
           Set-AuthenticodeSignature -FilePath out\client\XiazhangPro.Client.exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
       - name: Package
         run: |
-          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.2.1.zip
-          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.2.1.zip
+          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.3.0.zip
+          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.3.0.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.1
-          name: 夏种财务专业版 v0.2.1 二三四期
+          tag_name: v0.3.0
+          name: 夏种财务专业版 v0.3.0 整体版（1-4期合并）
           files: |
-            XiazhangPro-Server-v0.2.1.zip
-            XiazhangPro-Client-v0.2.1.zip
+            XiazhangPro-v0.3.0-AllInOne.zip
