@@ -47,6 +47,12 @@ public partial class MainWindow : Window
         CREATE TABLE IF NOT EXISTS cache_vouchers(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, vno TEXT, vdate TEXT, summary TEXT, status TEXT, maker TEXT, checker TEXT, version INTEGER, deleted INTEGER);
         CREATE TABLE IF NOT EXISTS cache_lines(id TEXT PRIMARY KEY, voucher_id TEXT, subject_code TEXT, subject_name TEXT, debit REAL, credit REAL, summary TEXT);
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS cache_arap(id TEXT PRIMARY KEY, book_id TEXT, partner_id TEXT, partner_name TEXT, kind TEXT, doc_date TEXT, due_date TEXT, amount REAL, settled REAL, summary TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_settle(id TEXT PRIMARY KEY, book_id TEXT, doc_id TEXT, sdate TEXT, amount REAL, method TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_invoices(id TEXT PRIMARY KEY, book_id TEXT, kind TEXT, inv_no TEXT, inv_date TEXT, partner_name TEXT, amount REAL, tax REAL, voucher_id TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_products(id TEXT PRIMARY KEY, book_id TEXT, code TEXT, name TEXT, unit TEXT, cost REAL, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_stock(id TEXT PRIMARY KEY, book_id TEXT, product_id TEXT, product_name TEXT, kind TEXT, qty REAL, price REAL, mdate TEXT, summary TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT, version INTEGER, deleted INTEGER);
         """);
         var m = QueryLocal("SELECT v FROM meta WHERE k='watermark'");
         _watermark = m.Count > 0 ? long.Parse((string)m[0]["v"]!) : 0;
@@ -130,7 +136,7 @@ public partial class MainWindow : Window
                 try { ExecLocal(sql, ps); } catch { }
             }
         }
-        Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers");
+        Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers"); Upsert("ar_ap_docs", "cache_arap"); Upsert("settlements", "cache_settle"); Upsert("invoices", "cache_invoices"); Upsert("products", "cache_products"); Upsert("stock_moves", "cache_stock"); Upsert("payroll", "cache_payroll");
         if (data.TryGetProperty("voucher_lines", out var lines))
         {
             ExecLocal("DELETE FROM cache_lines");
@@ -152,6 +158,11 @@ public partial class MainWindow : Window
         BooksGrid.ItemsSource = QueryLocal("SELECT company AS 公司, tax_no AS 税号, start_ym AS 启用, standard AS 准则, enabled AS 启用状态 FROM cache_books WHERE deleted=0").Select(d => new { 公司 = d["公司"], 税号 = d["税号"], 启用 = d["启用"], 准则 = d["准则"] }).ToList();
         SubjectsGrid.ItemsSource = QueryLocal("SELECT code AS 编码, name AS 名称, direction AS 方向 FROM cache_subjects WHERE deleted=0 ORDER BY code").Select(d => new { 编码 = d["编码"], 名称 = d["名称"], 方向 = d["方向"] }).ToList();
         VouchersGrid.ItemsSource = QueryLocal("SELECT vno AS 凭证号, vdate AS 日期, summary AS 摘要, status AS 状态, maker AS 制单 FROM cache_vouchers WHERE deleted=0 ORDER BY vdate DESC").Select(d => new { 凭证号 = d["凭证号"], 日期 = d["日期"], 摘要 = d["摘要"], 状态 = d["状态"], 制单 = d["制单"] }).ToList();
+        ArapGrid.ItemsSource = QueryLocal("SELECT partner_name AS 往来单位, kind AS 类型, amount AS 金额, settled AS 已核销, due_date AS 到期日 FROM cache_arap WHERE deleted=0 ORDER BY due_date").Select(d => new { 往来单位 = d["往来单位"], 类型 = d["类型"], 金额 = d["金额"], 已核销 = d["已核销"], 到期日 = d["到期日"] }).ToList();
+        InvGrid.ItemsSource = QueryLocal("SELECT kind AS 类型, inv_no AS 发票号, partner_name AS 往来单位, amount AS 金额, tax AS 税额 FROM cache_invoices WHERE deleted=0 ORDER BY inv_date DESC").Select(d => new { 类型 = d["类型"], 发票号 = d["发票号"], 往来单位 = d["往来单位"], 金额 = d["金额"], 税额 = d["税额"] }).ToList();
+        StockGrid.ItemsSource = QueryLocal("SELECT product_name AS 商品, kind AS 类型, qty AS 数量, price AS 单价, mdate AS 日期 FROM cache_stock WHERE deleted=0 ORDER BY mdate DESC").Select(d => new { 商品 = d["商品"], 类型 = d["类型"], 数量 = d["数量"], 单价 = d["单价"], 日期 = d["日期"] }).ToList();
+        PayrollGrid.ItemsSource = QueryLocal("SELECT ym AS 月份, user_name AS 员工, base AS 基本工资, bonus AS 奖金, net AS 实发, status AS 状态 FROM cache_payroll WHERE deleted=0 ORDER BY ym DESC").Select(d => new { 月份 = d["月份"], 员工 = d["员工"], 基本工资 = d["基本工资"], 奖金 = d["奖金"], 实发 = d["实发"], 状态 = d["状态"] }).ToList();
+        UsersGrid.ItemsSource = QueryLocal("SELECT username AS 员工号, name AS 姓名, role_id AS 角色, enabled AS 启用 FROM cache_users WHERE deleted=0").Select(d => new { 员工号 = d["员工号"], 姓名 = d["姓名"], 角色 = d["角色"], 启用 = d["启用"] }).ToList();
     }
     void OnNewBook(object sender, RoutedEventArgs e)
     {
@@ -194,5 +205,74 @@ public partial class MainWindow : Window
         req.Headers.Add("X-Token", _token);
         await _http.SendAsync(req);
         await SyncAsync();
+    }
+
+    void OnNewArap(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        if (!double.TryParse(ArapAmountBox.Text, out var amt)) { MessageBox.Show("金额不正确"); return; }
+        var id = Guid.NewGuid().ToString("N"); var kind = ArapKindBox.Text.Trim() == "应付" ? "payable" : "receivable";
+        ExecLocal("INSERT INTO cache_arap(id,book_id,partner_id,partner_name,kind,doc_date,due_date,amount,settled,summary,version,deleted) VALUES($id,$b,'',$p,$k,$d,$due,$a,0,'',1,0)",
+            ("$id", id), ("$b", book), ("$p", ArapPartnerBox.Text.Trim()), ("$k", kind), ("$d", DateTime.Now.ToString("yyyy-MM-dd")), ("$due", ArapDueBox.Text.Trim()), ("$a", amt));
+        QueueChange("ar_ap_docs", new() { ["id"] = id, ["book_id"] = book, ["partner_id"] = "", ["partner_name"] = ArapPartnerBox.Text.Trim(), ["kind"] = kind, ["doc_date"] = DateTime.Now.ToString("yyyy-MM-dd"), ["due_date"] = ArapDueBox.Text.Trim(), ["amount"] = amt.ToString(), ["settled"] = "0", ["summary"] = "" });
+        RefreshGrids();
+    }
+    void OnSettle(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); var rows = QueryLocal("SELECT id, amount, settled FROM cache_arap WHERE deleted=0 AND amount>settled ORDER BY due_date LIMIT 1");
+        if (rows.Count == 0) { MessageBox.Show("没有待核销单据"); return; }
+        if (!double.TryParse(SettleAmountBox.Text, out var amt)) { MessageBox.Show("核销金额不正确"); return; }
+        var docId = (string)rows[0]["id"]!; var sid = Guid.NewGuid().ToString("N");
+        ExecLocal("INSERT INTO cache_settle(id,book_id,doc_id,sdate,amount,method,version,deleted) VALUES($id,$b,$d,$dt,$a,'银行',1,0)", ("$id", sid), ("$b", book), ("$d", docId), ("$dt", DateTime.Now.ToString("yyyy-MM-dd")), ("$a", amt));
+        ExecLocal("UPDATE cache_arap SET settled=settled+$a WHERE id=$id", ("$a", amt), ("$id", docId));
+        QueueChange("settlements", new() { ["id"] = sid, ["book_id"] = book, ["doc_id"] = docId, ["sdate"] = DateTime.Now.ToString("yyyy-MM-dd"), ["amount"] = amt.ToString(), ["method"] = "银行" });
+        RefreshGrids();
+    }
+    void OnNewInvoice(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        double.TryParse(InvAmountBox.Text, out var amt); double.TryParse(InvTaxBox.Text, out var tax);
+        var id = Guid.NewGuid().ToString("N"); var kind = InvKindBox.Text.Trim() == "进项" ? "in" : "out";
+        ExecLocal("INSERT INTO cache_invoices(id,book_id,kind,inv_no,inv_date,partner_name,amount,tax,voucher_id,version,deleted) VALUES($id,$b,$k,$no,$d,$p,$a,$t,'',1,0)",
+            ("$id", id), ("$b", book), ("$k", kind), ("$no", InvNoBox.Text.Trim()), ("$d", DateTime.Now.ToString("yyyy-MM-dd")), ("$p", InvPartnerBox.Text.Trim()), ("$a", amt), ("$t", tax));
+        QueueChange("invoices", new() { ["id"] = id, ["book_id"] = book, ["kind"] = kind, ["inv_no"] = InvNoBox.Text.Trim(), ["inv_date"] = DateTime.Now.ToString("yyyy-MM-dd"), ["partner_name"] = InvPartnerBox.Text.Trim(), ["amount"] = amt.ToString(), ["tax"] = tax.ToString(), ["voucher_id"] = "" });
+        RefreshGrids();
+    }
+    void OnNewStock(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        double.TryParse(StockQtyBox.Text, out var qty); double.TryParse(StockPriceBox.Text, out var price);
+        var id = Guid.NewGuid().ToString("N"); var kind = StockKindBox.Text.Trim() == "出库" ? "out" : "in";
+        ExecLocal("INSERT INTO cache_stock(id,book_id,product_id,product_name,kind,qty,price,mdate,summary,version,deleted) VALUES($id,$b,'',$p,$k,$q,$pr,$d,'',1,0)",
+            ("$id", id), ("$b", book), ("$p", StockNameBox.Text.Trim()), ("$k", kind), ("$q", qty), ("$pr", price), ("$d", DateTime.Now.ToString("yyyy-MM-dd")));
+        QueueChange("stock_moves", new() { ["id"] = id, ["book_id"] = book, ["product_id"] = "", ["product_name"] = StockNameBox.Text.Trim(), ["kind"] = kind, ["qty"] = qty.ToString(), ["price"] = price.ToString(), ["mdate"] = DateTime.Now.ToString("yyyy-MM-dd"), ["summary"] = "" });
+        RefreshGrids();
+    }
+    void OnNewPayroll(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        double.TryParse(PayBaseBox.Text, out var b); double.TryParse(PayBonusBox.Text, out var bo); double.TryParse(PayTaxBox.Text, out var tax); double.TryParse(PaySocialBox.Text, out var soc);
+        var net = b + bo - tax - soc; var id = Guid.NewGuid().ToString("N");
+        ExecLocal("INSERT INTO cache_payroll(id,book_id,ym,user_id,user_name,base,bonus,deduct,tax,social,net,status,version,deleted) VALUES($id,$bk,$ym,'',$n,$b,$bo,0,$t,$s,$net,'draft',1,0)",
+            ("$id", id), ("$bk", book), ("$ym", DateTime.Now.ToString("yyyy-MM")), ("$n", PayNameBox.Text.Trim()), ("$b", b), ("$bo", bo), ("$t", tax), ("$s", soc), ("$net", net));
+        QueueChange("payroll", new() { ["id"] = id, ["book_id"] = book, ["ym"] = DateTime.Now.ToString("yyyy-MM"), ["user_id"] = "", ["user_name"] = PayNameBox.Text.Trim(), ["base"] = b.ToString(), ["bonus"] = bo.ToString(), ["deduct"] = "0", ["tax"] = tax.ToString(), ["social"] = soc.ToString(), ["net"] = net.ToString(), ["status"] = "draft" });
+        RefreshGrids();
+    }
+    async void OnCreateUser(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("新建员工需联网（管理员操作）"); return; }
+        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create") { Content = JsonContent.Create(new { username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim(), password = NewPassBox.Text.Trim(), role_id = "" }) };
+        req.Headers.Add("X-Token", _token);
+        var r = await _http.SendAsync(req);
+        MessageBox.Show(r.IsSuccessStatusCode ? "员工已创建" : "创建失败（需管理员权限）");
+        await SyncAsync();
+    }
+    async void OnBackup(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("备份需联网"); return; }
+        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/backup");
+        req.Headers.Add("X-Token", _token);
+        var r = await _http.SendAsync(req);
+        MessageBox.Show(r.IsSuccessStatusCode ? "服务器备份完成（备份机可拉取快照）" : "备份失败（需备份权限）");
     }
 }

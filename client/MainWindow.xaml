@@ -46,7 +46,47 @@
           </StackPanel>
           <DataGrid x:Name="VouchersGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
         </DockPanel></TabItem>
-        <TabItem Header="员工与权限"><TextBlock Text="员工/角色权限管理在服务器管理员端操作；客户端按服务器下发权限显示功能。（第一期：服务器接口已支持，管理界面随第二期完善）" Margin="12" TextWrapping="Wrap"/></TabItem>
+        <TabItem Header="应收应付"><DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+            <TextBox x:Name="ArapPartnerBox" Width="160" ToolTip="往来单位"/><TextBox x:Name="ArapKindBox" Width="70" Margin="8,0,0,0" Text="应收" ToolTip="应收/应付"/>
+            <TextBox x:Name="ArapAmountBox" Width="100" Margin="8,0,0,0" ToolTip="金额"/><TextBox x:Name="ArapDueBox" Width="110" Margin="8,0,0,0" ToolTip="到期日 yyyy-MM-dd"/>
+            <Button Content="新增单据" Click="OnNewArap" Margin="8,0,0,0"/>
+            <TextBox x:Name="SettleAmountBox" Width="100" Margin="16,0,0,0" ToolTip="核销金额"/><Button Content="核销最早一笔" Click="OnSettle" Margin="8,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="ArapGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
+        </DockPanel></TabItem>
+        <TabItem Header="发票"><DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+            <TextBox x:Name="InvKindBox" Width="70" Text="销项" ToolTip="进项/销项"/><TextBox x:Name="InvNoBox" Width="140" Margin="8,0,0,0" ToolTip="发票号"/>
+            <TextBox x:Name="InvPartnerBox" Width="160" Margin="8,0,0,0" ToolTip="往来单位"/><TextBox x:Name="InvAmountBox" Width="100" Margin="8,0,0,0" ToolTip="金额"/>
+            <TextBox x:Name="InvTaxBox" Width="90" Margin="8,0,0,0" ToolTip="税额"/><Button Content="登记发票" Click="OnNewInvoice" Margin="8,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="InvGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
+        </DockPanel></TabItem>
+        <TabItem Header="库存"><DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+            <TextBox x:Name="StockNameBox" Width="160" ToolTip="商品"/><TextBox x:Name="StockKindBox" Width="70" Margin="8,0,0,0" Text="入库" ToolTip="入库/出库"/>
+            <TextBox x:Name="StockQtyBox" Width="90" Margin="8,0,0,0" ToolTip="数量"/><TextBox x:Name="StockPriceBox" Width="90" Margin="8,0,0,0" ToolTip="单价"/>
+            <Button Content="登记出入库" Click="OnNewStock" Margin="8,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="StockGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
+        </DockPanel></TabItem>
+        <TabItem Header="工资"><DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+            <TextBox x:Name="PayNameBox" Width="120" ToolTip="员工姓名"/><TextBox x:Name="PayBaseBox" Width="100" Margin="8,0,0,0" ToolTip="基本工资"/>
+            <TextBox x:Name="PayBonusBox" Width="90" Margin="8,0,0,0" ToolTip="奖金"/><TextBox x:Name="PayTaxBox" Width="90" Margin="8,0,0,0" ToolTip="个税"/>
+            <TextBox x:Name="PaySocialBox" Width="90" Margin="8,0,0,0" ToolTip="社保"/><Button Content="计算工资" Click="OnNewPayroll" Margin="8,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="PayrollGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
+        </DockPanel></TabItem>
+        <TabItem Header="员工与权限"><DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="4">
+            <TextBox x:Name="NewUserBox" Width="120" ToolTip="新员工号"/><TextBox x:Name="NewNameBox" Width="120" Margin="8,0,0,0" ToolTip="姓名"/>
+            <TextBox x:Name="NewPassBox" Width="120" Margin="8,0,0,0" ToolTip="初始密码"/><Button Content="新建员工(管理员)" Click="OnCreateUser" Margin="8,0,0,0"/>
+            <Button Content="服务器备份" Click="OnBackup" Margin="16,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="UsersGrid" AutoGenerateColumns="True" IsReadOnly="True"/>
+        </DockPanel></TabItem>
       </TabControl>
     </DockPanel>
   </Grid>
