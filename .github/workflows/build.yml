@@ -11,6 +11,15 @@ jobs:
         run: dotnet publish server/XiazhangPro.Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/server
       - name: Build client
         run: dotnet publish client/XiazhangPro.Client.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/client
+      - name: Sign exes (self-signed, reduces SmartScreen)
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=XiazhangPro" -CertStoreLocation Cert:\CurrentUser\My
+          $pwd = ConvertTo-SecureString -String "xzpro" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath xiazhangpro-sign.pfx -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath out\XiazhangPro-TrustCert.cer | Out-Null
+          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -First 1).FullName
+          & $signtool sign /f xiazhangpro-sign.pfx /p xzpro /fd SHA256 out\server\XiazhangPro.Server.exe out\client\XiazhangPro.Client.exe
       - name: Package
         run: |
           Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.2.0.zip
