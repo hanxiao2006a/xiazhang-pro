@@ -18,13 +18,22 @@ jobs:
           Export-Certificate -Cert $cert -FilePath out\XiazhangPro-TrustCert.cer | Out-Null
           Set-AuthenticodeSignature -FilePath out\server\XiazhangPro.Server.exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
           Set-AuthenticodeSignature -FilePath out\client\XiazhangPro.Client.exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
-      - name: Package
+      - name: Package (整体版单包)
+        shell: pwsh
         run: |
-          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.3.0.zip
-          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.3.0.zip
+          New-Item -ItemType Directory -Force "pkg/夏种财务专业版-整体版/服务器-管理员笔记本" | Out-Null
+          New-Item -ItemType Directory -Force "pkg/夏种财务专业版-整体版/客户端-员工电脑" | Out-Null
+          Copy-Item out/server/* "pkg/夏种财务专业版-整体版/服务器-管理员笔记本" -Recurse
+          Copy-Item out/client/* "pkg/夏种财务专业版-整体版/客户端-员工电脑" -Recurse
+          Copy-Item out/XiazhangPro-TrustCert.cer "pkg/夏种财务专业版-整体版/" -ErrorAction SilentlyContinue
+          $guide = "夏种财务专业版 整体版（1-4期合并）`n`n【第一步 服务器】在管理员笔记本打开「服务器-管理员笔记本」文件夹，运行 XiazhangPro.Server.exe，黑窗口保持开着，防火墙点允许。`n【第二步 查IP】管理员笔记本按 Win+R 输入 cmd 回车，再输入 ipconfig 回车，记下 IPv4 地址（如 192.168.1.10）。`n【第三步 客户端】每台员工电脑打开「客户端-员工电脑」文件夹，运行 XiazhangPro.Client.exe。`n【第四步 登录】服务器地址填 http://管理员IP:8866（本机测试填 http://127.0.0.1:8866），员工号 admin，密码 admin123，登录后改密码。`n【若被SmartScreen拦截】双击 XiazhangPro-TrustCert.cer 安装证书（选受信任的根证书颁发机构），或点「更多信息-仍要运行」。`n【数据】服务器数据在「服务器-管理员笔记本/xiazhang-pro-data」文件夹，升级时保留此文件夹数据不丢。"
+          $guide | Out-File -Encoding utf8 "pkg/夏种财务专业版-整体版/使用说明.txt"
+          Compress-Archive -Path "pkg/夏种财务专业版-整体版" -DestinationPath XiazhangPro-v0.3.0-AllInOne.zip
+          Get-Item XiazhangPro-v0.3.0-AllInOne.zip | Select-Object Name, Length
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.3.0
           name: 夏种财务专业版 v0.3.0 整体版（1-4期合并）
+          fail_on_unmatched_files: true
           files: |
             XiazhangPro-v0.3.0-AllInOne.zip
