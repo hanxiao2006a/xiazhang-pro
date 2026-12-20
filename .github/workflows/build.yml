@@ -15,19 +15,17 @@ jobs:
         shell: pwsh
         run: |
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=XiazhangPro" -CertStoreLocation Cert:\CurrentUser\My
-          $pwd = ConvertTo-SecureString -String "xzpro" -Force -AsPlainText
-          Export-PfxCertificate -Cert $cert -FilePath xiazhangpro-sign.pfx -Password $pwd | Out-Null
           Export-Certificate -Cert $cert -FilePath out\XiazhangPro-TrustCert.cer | Out-Null
-          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -First 1).FullName
-          & $signtool sign /f xiazhangpro-sign.pfx /p xzpro /fd SHA256 out\server\XiazhangPro.Server.exe out\client\XiazhangPro.Client.exe
+          Set-AuthenticodeSignature -FilePath out\server\XiazhangPro.Server.exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
+          Set-AuthenticodeSignature -FilePath out\client\XiazhangPro.Client.exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
       - name: Package
         run: |
-          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.2.0.zip
-          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.2.0.zip
+          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.2.1.zip
+          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.2.1.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: 夏种财务专业版 v0.2.0 二三四期
+          tag_name: v0.2.1
+          name: 夏种财务专业版 v0.2.1 二三四期
           files: |
-            XiazhangPro-Server-v0.2.0.zip
-            XiazhangPro-Client-v0.2.0.zip
+            XiazhangPro-Server-v0.2.1.zip
+            XiazhangPro-Client-v0.2.1.zip
