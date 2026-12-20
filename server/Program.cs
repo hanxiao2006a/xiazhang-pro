@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS voucher_lines(id TEXT PRIMARY KEY, voucher_id TEXT, s
 CREATE TABLE IF NOT EXISTS partners(id TEXT PRIMARY KEY, book_id TEXT, name TEXT, type TEXT, tax_no TEXT, contact TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT, username TEXT, action TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, expires TEXT);
+CREATE TABLE IF NOT EXISTS ar_ap_docs(id TEXT PRIMARY KEY, book_id TEXT, partner_id TEXT, partner_name TEXT, kind TEXT, doc_date TEXT, due_date TEXT, amount REAL, settled REAL DEFAULT 0, summary TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS settlements(id TEXT PRIMARY KEY, book_id TEXT, doc_id TEXT, sdate TEXT, amount REAL, method TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS invoices(id TEXT PRIMARY KEY, book_id TEXT, kind TEXT, inv_no TEXT, inv_date TEXT, partner_name TEXT, amount REAL, tax REAL, voucher_id TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, book_id TEXT, code TEXT, name TEXT, unit TEXT, cost REAL DEFAULT 0, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stock_moves(id TEXT PRIMARY KEY, book_id TEXT, product_id TEXT, product_name TEXT, kind TEXT, qty REAL, price REAL, mdate TEXT, summary TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT DEFAULT 'draft', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 """);
 if (Query("SELECT id FROM users WHERE username='admin'").Count == 0)
 {
@@ -89,7 +95,7 @@ bool Can(Dictionary<string, object?> u, string module, string action)
 object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.1.0" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.2.0" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -106,7 +112,7 @@ app.MapPost("/api/login", async (HttpRequest req) =>
 app.MapPost("/api/logout", (HttpRequest req) => { Exec("DELETE FROM sessions WHERE token=$t", ("$t", req.Headers["X-Token"].FirstOrDefault() ?? "")); return Results.Json(new { ok = true }); });
 
 // 通用 CRUD（带版本与软删，供同步）
-string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners" };
+string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "payroll" };
 app.MapGet("/api/sync/pull", (HttpRequest req) =>
 {
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
@@ -132,7 +138,7 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
         foreach (var ch in body.Changes)
         {
             if (!Tables.Contains(ch.Table)) continue;
-            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : "ar_ap";
+            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : ch.Table == "invoices" ? "invoices" : ch.Table == "products" || ch.Table == "stock_moves" ? "inventory" : ch.Table == "payroll" ? "payroll" : "ar_ap";
             var action = ch.Deleted ? "delete" : "edit";
             if (!Can(u, module, action) && !Can(u, module, "add")) continue;
             var cols = ch.Fields.Keys.Where(k => k.All(c => char.IsLetterOrDigit(c) || c == '_')).ToList();
@@ -194,13 +200,190 @@ app.MapPost("/api/backup", (HttpRequest req) =>
     return Results.Json(new { ok = true, file = name });
 });
 
+
+// ---------- 二期：应收应付/发票 报表 ----------
+app.MapGet("/api/reports/aging", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "ar_ap", "view")) return Results.Json(Deny());
+    var book = req.Query["book"].FirstOrDefault() ?? "";
+    var rows = Query("SELECT partner_name, kind, SUM(amount-settled) AS balance, MIN(due_date) AS earliest_due FROM ar_ap_docs WHERE book_id=$b AND deleted=0 AND amount>settled GROUP BY partner_name, kind", ("$b", book));
+    return Results.Json(new { ok = true, rows });
+});
+app.MapGet("/api/reports/balance", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "ledger", "view")) return Results.Json(Deny());
+    var book = req.Query["book"].FirstOrDefault() ?? "";
+    var rows = Query("SELECT l.subject_code, l.subject_name, SUM(l.debit) AS debit, SUM(l.credit) AS credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.book_id=$b AND v.deleted=0 AND v.status='audited' GROUP BY l.subject_code, l.subject_name ORDER BY l.subject_code", ("$b", book));
+    return Results.Json(new { ok = true, rows });
+});
+// ---------- 四期：员工/角色权限管理 ----------
+app.MapPost("/api/users/create", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "users", "add")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var id = Guid.NewGuid().ToString("N");
+    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$t,$by)",
+        ("$id", id), ("$un", b.GetValueOrDefault("username", "")), ("$n", b.GetValueOrDefault("name", "")), ("$h", Hash(b.GetValueOrDefault("password", "123456"))), ("$r", b.GetValueOrDefault("role_id", "")), ("$t", Now()), ("$by", u["username"]));
+    Log((string)u["username"]!, "新建员工", b.GetValueOrDefault("username", ""));
+    return Results.Json(new { ok = true, id });
+});
+app.MapPost("/api/users/password", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var target = b.GetValueOrDefault("user_id", (string)u["id"]!);
+    if (target != (string)u["id"]! && !Can(u, "users", "edit")) return Results.Json(Deny());
+    Exec("UPDATE users SET pass_hash=$h, version=version+1, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$t", Now()), ("$id", target));
+    Log((string)u["username"]!, "修改密码", target);
+    return Results.Json(new { ok = true });
+});
+app.MapPost("/api/roles/perms", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "roles", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<RolePermsBody>();
+    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES($id,$n,$t,$by) ON CONFLICT(id) DO UPDATE SET name=$n, version=version+1, updated_at=$t",
+            ("$id", b.RoleId), ("$n", b.RoleName), ("$t", Now()), ("$by", u["username"]));
+        Exec("DELETE FROM role_perms WHERE role_id=$r", ("$r", b.RoleId));
+        foreach (var p in b.Perms ?? new()) Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES($r,$m,$a)", ("$r", b.RoleId), ("$m", p.Module), ("$a", p.Action));
+        Log((string)u["username"]!, "设置角色权限", b.RoleName);
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/books/assign", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "books", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<AssignBody>();
+    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
+    Exec("DELETE FROM book_users WHERE book_id=$b", ("$b", b.BookId));
+    foreach (var uid in b.UserIds ?? new()) Exec("INSERT OR IGNORE INTO book_users(book_id,user_id) VALUES($b,$u)", ("$b", b.BookId), ("$u", uid));
+    Log((string)u["username"]!, "分配账套", b.BookId);
+    return Results.Json(new { ok = true });
+});
+// ---------- 四期：备份快照/接管 ----------
+app.MapGet("/api/backup/snapshot", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "backup", "view")) return Results.Json(Deny());
+    var dest = Path.Combine(dataDir, "snapshot.db");
+    using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
+    return Results.File(File.ReadAllBytes(dest), "application/octet-stream", $"xiazhang-snapshot-{DateTime.Now:yyyyMMdd-HHmmss}.db");
+});
+app.MapPost("/api/backup/restore", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if ((string?)u["role_id"] != "role-admin") return Results.Json(Deny());
+    var dest = Path.Combine(dataDir, "restore.db");
+    await using (var fs = File.Create(dest)) await req.Body.CopyToAsync(fs);
+    Log((string)u["username"]!, "恢复备份", "快照已接收，重启服务器后生效");
+    return Results.Json(new { ok = true, note = "快照已接收，重启服务器后自动接管" });
+});
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
 Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
 Console.WriteLine("初始管理员: admin / admin123（登录后请修改密码）");
 Console.WriteLine("关闭此窗口即停止服务器。");
+
+// ---------- 二期：应收应付/发票 报表 ----------
+app.MapGet("/api/reports/aging", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "ar_ap", "view")) return Results.Json(Deny());
+    var book = req.Query["book"].FirstOrDefault() ?? "";
+    var rows = Query("SELECT partner_name, kind, SUM(amount-settled) AS balance, MIN(due_date) AS earliest_due FROM ar_ap_docs WHERE book_id=$b AND deleted=0 AND amount>settled GROUP BY partner_name, kind", ("$b", book));
+    return Results.Json(new { ok = true, rows });
+});
+app.MapGet("/api/reports/balance", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "ledger", "view")) return Results.Json(Deny());
+    var book = req.Query["book"].FirstOrDefault() ?? "";
+    var rows = Query("SELECT l.subject_code, l.subject_name, SUM(l.debit) AS debit, SUM(l.credit) AS credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.book_id=$b AND v.deleted=0 AND v.status='audited' GROUP BY l.subject_code, l.subject_name ORDER BY l.subject_code", ("$b", book));
+    return Results.Json(new { ok = true, rows });
+});
+// ---------- 四期：员工/角色权限管理 ----------
+app.MapPost("/api/users/create", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "users", "add")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var id = Guid.NewGuid().ToString("N");
+    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$t,$by)",
+        ("$id", id), ("$un", b.GetValueOrDefault("username", "")), ("$n", b.GetValueOrDefault("name", "")), ("$h", Hash(b.GetValueOrDefault("password", "123456"))), ("$r", b.GetValueOrDefault("role_id", "")), ("$t", Now()), ("$by", u["username"]));
+    Log((string)u["username"]!, "新建员工", b.GetValueOrDefault("username", ""));
+    return Results.Json(new { ok = true, id });
+});
+app.MapPost("/api/users/password", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var target = b.GetValueOrDefault("user_id", (string)u["id"]!);
+    if (target != (string)u["id"]! && !Can(u, "users", "edit")) return Results.Json(Deny());
+    Exec("UPDATE users SET pass_hash=$h, version=version+1, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$t", Now()), ("$id", target));
+    Log((string)u["username"]!, "修改密码", target);
+    return Results.Json(new { ok = true });
+});
+app.MapPost("/api/roles/perms", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "roles", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<RolePermsBody>();
+    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES($id,$n,$t,$by) ON CONFLICT(id) DO UPDATE SET name=$n, version=version+1, updated_at=$t",
+            ("$id", b.RoleId), ("$n", b.RoleName), ("$t", Now()), ("$by", u["username"]));
+        Exec("DELETE FROM role_perms WHERE role_id=$r", ("$r", b.RoleId));
+        foreach (var p in b.Perms ?? new()) Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES($r,$m,$a)", ("$r", b.RoleId), ("$m", p.Module), ("$a", p.Action));
+        Log((string)u["username"]!, "设置角色权限", b.RoleName);
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/books/assign", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "books", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<AssignBody>();
+    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
+    Exec("DELETE FROM book_users WHERE book_id=$b", ("$b", b.BookId));
+    foreach (var uid in b.UserIds ?? new()) Exec("INSERT OR IGNORE INTO book_users(book_id,user_id) VALUES($b,$u)", ("$b", b.BookId), ("$u", uid));
+    Log((string)u["username"]!, "分配账套", b.BookId);
+    return Results.Json(new { ok = true });
+});
+// ---------- 四期：备份快照/接管 ----------
+app.MapGet("/api/backup/snapshot", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "backup", "view")) return Results.Json(Deny());
+    var dest = Path.Combine(dataDir, "snapshot.db");
+    using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
+    return Results.File(File.ReadAllBytes(dest), "application/octet-stream", $"xiazhang-snapshot-{DateTime.Now:yyyyMMdd-HHmmss}.db");
+});
+app.MapPost("/api/backup/restore", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if ((string?)u["role_id"] != "role-admin") return Results.Json(Deny());
+    var dest = Path.Combine(dataDir, "restore.db");
+    await using (var fs = File.Create(dest)) await req.Body.CopyToAsync(fs);
+    Log((string)u["username"]!, "恢复备份", "快照已接收，重启服务器后生效");
+    return Results.Json(new { ok = true, note = "快照已接收，重启服务器后自动接管" });
+});
 Console.WriteLine("==================================================");
 app.Run();
 
 record PushBody(List<Change>? Changes);
+record RolePermsBody(string RoleId, string RoleName, List<PermItem>? Perms);
+record PermItem(string Module, string Action);
+record AssignBody(string BookId, List<string>? UserIds);
 record Change(string Table, Dictionary<string, string> Fields, bool Deleted, List<Dictionary<string, string>>? Lines);
