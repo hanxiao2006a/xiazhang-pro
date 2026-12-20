@@ -1,0 +1,24 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '8.0.x' }
+      - name: Build server
+        run: dotnet publish server/XiazhangPro.Server.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/server
+      - name: Build client
+        run: dotnet publish client/XiazhangPro.Client.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/client
+      - name: Package
+        run: |
+          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.1.0.zip
+          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.1.0.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: 夏种财务专业版 v0.1.0 第一期
+          files: |
+            XiazhangPro-Server-v0.1.0.zip
+            XiazhangPro-Client-v0.1.0.zip
