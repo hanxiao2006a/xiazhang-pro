@@ -13,12 +13,12 @@ jobs:
         run: dotnet publish client/XiazhangPro.Client.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/client
       - name: Package
         run: |
-          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.1.0.zip
-          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.1.0.zip
+          Compress-Archive -Path out/server/* -DestinationPath XiazhangPro-Server-v0.2.0.zip
+          Compress-Archive -Path out/client/* -DestinationPath XiazhangPro-Client-v0.2.0.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: 夏种财务专业版 v0.1.0 第一期
+          tag_name: v0.2.0
+          name: 夏种财务专业版 v0.2.0 二三四期
           files: |
-            XiazhangPro-Server-v0.1.0.zip
-            XiazhangPro-Client-v0.1.0.zip
+            XiazhangPro-Server-v0.2.0.zip
+            XiazhangPro-Client-v0.2.0.zip
