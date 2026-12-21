@@ -13,6 +13,20 @@ Directory.CreateDirectory(dataDir);
 var dbPath = Path.Combine(dataDir, "xiazhang-pro.db");
 var connStr = $"Data Source={dbPath}";
 
+// 备份接管：若存在 restore.db（上次恢复请求接收的快照），启动时接管为主库，旧库另存
+var restorePath = Path.Combine(dataDir, "restore.db");
+if (File.Exists(restorePath))
+{
+    try
+    {
+        if (File.Exists(dbPath)) File.Move(dbPath, Path.Combine(dataDir, $"pre-restore-{DateTime.Now:yyyyMMdd-HHmmss}.db"), true);
+        foreach (var suf in new[] { "-wal", "-shm" }) { var f = dbPath + suf; if (File.Exists(f)) File.Delete(f); }
+        File.Move(restorePath, dbPath, true);
+        Console.WriteLine("已接管恢复快照 restore.db 为主库（旧库已另存 pre-restore-*.db）");
+    }
+    catch (Exception ex) { Console.WriteLine("恢复快照接管失败：" + ex.Message); }
+}
+
 SqliteConnection Open()
 {
     var c = new SqliteConnection(connStr);
@@ -77,6 +91,34 @@ if (Query("SELECT id FROM users WHERE username='admin'").Count == 0)
 }
 void Log(string user, string action, string detail = "") => Exec("INSERT INTO logs(t,username,action,detail) VALUES($t,$u,$a,$d)", ("$t", Now()), ("$u", user), ("$a", action), ("$d", detail));
 
+// 全局同步序号：所有表的 version 统一取全局递增序号，客户端按水位拉取才不会漏掉新记录
+Exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER)");
+if (Query("SELECT v FROM meta WHERE k='seq'").Count == 0)
+{
+    var mx = Query("SELECT COALESCE(MAX(version),0) AS v FROM (SELECT version FROM users UNION ALL SELECT version FROM roles UNION ALL SELECT version FROM books UNION ALL SELECT version FROM subjects UNION ALL SELECT version FROM vouchers UNION ALL SELECT version FROM partners UNION ALL SELECT version FROM ar_ap_docs UNION ALL SELECT version FROM settlements UNION ALL SELECT version FROM invoices UNION ALL SELECT version FROM products UNION ALL SELECT version FROM stock_moves UNION ALL SELECT version FROM payroll)");
+    Exec("INSERT INTO meta(k,v) VALUES('seq',$v)", ("$v", mx[0]["v"]));
+}
+long NextSeq()
+{
+    Exec("UPDATE meta SET v=v+1 WHERE k='seq'");
+    return (long)Query("SELECT v FROM meta WHERE k='seq'")[0]["v"]!;
+}
+// 默认员工角色：新建员工默认归入此角色，保证员工能记账同步（管理员可在权限接口细化）
+if (Query("SELECT id FROM roles WHERE id='role-employee'").Count == 0)
+{
+    Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES('role-employee','普通员工',$t,'system')", ("$t", Now()));
+    var empPerms = new Dictionary<string, string[]>
+    {
+        ["books"] = new[] { "view" }, ["subjects"] = new[] { "view", "add", "edit" },
+        ["vouchers"] = new[] { "view", "add", "edit" }, ["ledger"] = new[] { "view" }, ["reports"] = new[] { "view" },
+        ["ar_ap"] = new[] { "view", "add", "edit" }, ["invoices"] = new[] { "view", "add", "edit" },
+        ["inventory"] = new[] { "view", "add", "edit" }, ["payroll"] = new[] { "view" }
+    };
+    foreach (var (m, acts) in empPerms)
+        foreach (var a in acts)
+            Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-employee',$m,$a)", ("$m", m), ("$a", a));
+}
+
 // ---------- 鉴权 ----------
 Dictionary<string, object?>? Auth(HttpRequest req)
 {
@@ -96,7 +138,7 @@ object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.2.0" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.1" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -124,8 +166,9 @@ app.MapGet("/api/sync/pull", (HttpRequest req) =>
     data["voucher_lines"] = Query("SELECT * FROM voucher_lines");
     data["role_perms"] = Query("SELECT * FROM role_perms");
     data["book_users"] = Query("SELECT * FROM book_users");
-    var maxv = Query("SELECT COALESCE(MAX(version),0) AS v FROM (SELECT version FROM users UNION ALL SELECT version FROM books UNION ALL SELECT version FROM subjects UNION ALL SELECT version FROM vouchers UNION ALL SELECT version FROM partners UNION ALL SELECT version FROM roles)");
-    return Results.Json(new { ok = true, version = maxv[0]["v"], data });
+    var seqRow = Query("SELECT v FROM meta WHERE k='seq'");
+    long curSeq = seqRow.Count > 0 ? (long)seqRow[0]["v"]! : 0;
+    return Results.Json(new { ok = true, version = curSeq, data });
 });
 app.MapPost("/api/sync/push", async (HttpRequest req) =>
 {
@@ -144,8 +187,7 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
             if (!Can(u, module, action) && !Can(u, module, "add")) continue;
             var cols = ch.Fields.Keys.Where(k => k.All(c => char.IsLetterOrDigit(c) || c == '_')).ToList();
             if (cols.Count == 0 || !ch.Fields.ContainsKey("id")) continue;
-            var existing = Query($"SELECT version FROM {ch.Table} WHERE id=$id", ("$id", ch.Fields["id"]));
-            long newVer = existing.Count > 0 ? (long)(existing[0]["version"] ?? 0L) + 1 : 1;
+            long newVer = NextSeq(); // 全局序号，保证其他客户端按水位拉取不漏新记录
             var allCols = cols.Concat(new[] { "version", "updated_at", "updated_by", "deleted" }).Distinct().ToList();
             var sql = $"INSERT INTO {ch.Table}({string.Join(",", allCols)}) VALUES({string.Join(",", allCols.Select(c => "$" + c))}) " +
                       $"ON CONFLICT(id) DO UPDATE SET {string.Join(",", allCols.Where(c => c != "id").Select(c => $"{c}=$" + c))}";
@@ -177,8 +219,8 @@ app.MapPost("/api/vouchers/audit", async (HttpRequest req) =>
     await writeLock.WaitAsync();
     try
     {
-        Exec("UPDATE vouchers SET status='audited', checker=$c, version=version+1, updated_at=$t, updated_by=$u WHERE id=$id AND status='draft'",
-            ("$c", u["username"]), ("$t", Now()), ("$u", u["username"]), ("$id", body.GetValueOrDefault("id", "")));
+        Exec("UPDATE vouchers SET status='audited', checker=$c, version=$ver, updated_at=$t, updated_by=$u WHERE id=$id AND status='draft'",
+            ("$c", u["username"]), ("$ver", NextSeq()), ("$t", Now()), ("$u", u["username"]), ("$id", body.GetValueOrDefault("id", "")));
         Log((string)u["username"]!, "审核凭证", body.GetValueOrDefault("id", ""));
         return Results.Json(new { ok = true });
     }
@@ -194,7 +236,7 @@ app.MapPost("/api/backup", (HttpRequest req) =>
 {
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
     if (!Can(u, "backup", "add")) return Results.Json(Deny());
-    var name = $"backup-{DateTime.Now:yyyyMMdd-HHmmss}.db";
+    var name = $"backup-{DateTime.Now:yyyyMMdd-HHmmss-fff}.db";
     var dest = Path.Combine(dataDir, name);
     using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
     Log((string)u["username"]!, "备份数据库", name);
@@ -225,11 +267,22 @@ app.MapPost("/api/users/create", async (HttpRequest req) =>
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
     if (!Can(u, "users", "add")) return Results.Json(Deny());
     var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
-    var id = Guid.NewGuid().ToString("N");
-    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$t,$by)",
-        ("$id", id), ("$un", b.GetValueOrDefault("username", "")), ("$n", b.GetValueOrDefault("name", "")), ("$h", Hash(b.GetValueOrDefault("password", "123456"))), ("$r", b.GetValueOrDefault("role_id", "")), ("$t", Now()), ("$by", u["username"]));
-    Log((string)u["username"]!, "新建员工", b.GetValueOrDefault("username", ""));
-    return Results.Json(new { ok = true, id });
+    var uname = b.GetValueOrDefault("username", "").Trim();
+    if (uname == "") return Results.Json(new { ok = false, err = "员工号不能为空" });
+    if (Query("SELECT id FROM users WHERE lower(username)=lower($u)", ("$u", uname)).Count > 0)
+        return Results.Json(new { ok = false, err = "员工号已存在" });
+    var roleId = b.GetValueOrDefault("role_id", "");
+    if (string.IsNullOrWhiteSpace(roleId)) roleId = "role-employee"; // 默认普通员工角色，保证能记账同步
+    await writeLock.WaitAsync();
+    try
+    {
+        var id = Guid.NewGuid().ToString("N");
+        Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$ver,$t,$by)",
+            ("$id", id), ("$un", uname), ("$n", b.GetValueOrDefault("name", "")), ("$h", Hash(b.GetValueOrDefault("password", "123456"))), ("$r", roleId), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
+        Log((string)u["username"]!, "新建员工", uname);
+        return Results.Json(new { ok = true, id });
+    }
+    finally { writeLock.Release(); }
 });
 app.MapPost("/api/users/password", async (HttpRequest req) =>
 {
@@ -237,9 +290,14 @@ app.MapPost("/api/users/password", async (HttpRequest req) =>
     var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
     var target = b.GetValueOrDefault("user_id", (string)u["id"]!);
     if (target != (string)u["id"]! && !Can(u, "users", "edit")) return Results.Json(Deny());
-    Exec("UPDATE users SET pass_hash=$h, version=version+1, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$t", Now()), ("$id", target));
-    Log((string)u["username"]!, "修改密码", target);
-    return Results.Json(new { ok = true });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("UPDATE users SET pass_hash=$h, version=$ver, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$ver", NextSeq()), ("$t", Now()), ("$id", target));
+        Log((string)u["username"]!, "修改密码", target);
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
 });
 app.MapPost("/api/roles/perms", async (HttpRequest req) =>
 {
@@ -250,8 +308,8 @@ app.MapPost("/api/roles/perms", async (HttpRequest req) =>
     await writeLock.WaitAsync();
     try
     {
-        Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES($id,$n,$t,$by) ON CONFLICT(id) DO UPDATE SET name=$n, version=version+1, updated_at=$t",
-            ("$id", b.RoleId), ("$n", b.RoleName), ("$t", Now()), ("$by", u["username"]));
+        Exec("INSERT INTO roles(id,name,version,updated_at,updated_by) VALUES($id,$n,$ver,$t,$by) ON CONFLICT(id) DO UPDATE SET name=$n, version=$ver, updated_at=$t",
+            ("$id", b.RoleId), ("$n", b.RoleName), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
         Exec("DELETE FROM role_perms WHERE role_id=$r", ("$r", b.RoleId));
         foreach (var p in b.Perms ?? new()) Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES($r,$m,$a)", ("$r", b.RoleId), ("$m", p.Module), ("$a", p.Action));
         Log((string)u["username"]!, "设置角色权限", b.RoleName);
@@ -265,10 +323,15 @@ app.MapPost("/api/books/assign", async (HttpRequest req) =>
     if (!Can(u, "books", "edit")) return Results.Json(Deny());
     var b = await req.ReadFromJsonAsync<AssignBody>();
     if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
-    Exec("DELETE FROM book_users WHERE book_id=$b", ("$b", b.BookId));
-    foreach (var uid in b.UserIds ?? new()) Exec("INSERT OR IGNORE INTO book_users(book_id,user_id) VALUES($b,$u)", ("$b", b.BookId), ("$u", uid));
-    Log((string)u["username"]!, "分配账套", b.BookId);
-    return Results.Json(new { ok = true });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("DELETE FROM book_users WHERE book_id=$b", ("$b", b.BookId));
+        foreach (var uid in b.UserIds ?? new()) Exec("INSERT OR IGNORE INTO book_users(book_id,user_id) VALUES($b,$u)", ("$b", b.BookId), ("$u", uid));
+        Log((string)u["username"]!, "分配账套", b.BookId);
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
 });
 // ---------- 四期：备份快照/接管 ----------
 app.MapGet("/api/backup/snapshot", (HttpRequest req) =>
@@ -276,6 +339,7 @@ app.MapGet("/api/backup/snapshot", (HttpRequest req) =>
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
     if (!Can(u, "backup", "view")) return Results.Json(Deny());
     var dest = Path.Combine(dataDir, "snapshot.db");
+    if (File.Exists(dest)) File.Delete(dest); // VACUUM INTO 目标已存在会报错，先删旧快照
     using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
     return Results.File(File.ReadAllBytes(dest), "application/octet-stream", $"xiazhang-snapshot-{DateTime.Now:yyyyMMdd-HHmmss}.db");
 });
@@ -294,92 +358,6 @@ Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + db
 Console.WriteLine("初始管理员: admin / admin123（登录后请修改密码）");
 Console.WriteLine("关闭此窗口即停止服务器。");
 
-// ---------- 二期：应收应付/发票 报表 ----------
-app.MapGet("/api/reports/aging", (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "ar_ap", "view")) return Results.Json(Deny());
-    var book = req.Query["book"].FirstOrDefault() ?? "";
-    var rows = Query("SELECT partner_name, kind, SUM(amount-settled) AS balance, MIN(due_date) AS earliest_due FROM ar_ap_docs WHERE book_id=$b AND deleted=0 AND amount>settled GROUP BY partner_name, kind", ("$b", book));
-    return Results.Json(new { ok = true, rows });
-});
-app.MapGet("/api/reports/balance", (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "ledger", "view")) return Results.Json(Deny());
-    var book = req.Query["book"].FirstOrDefault() ?? "";
-    var rows = Query("SELECT l.subject_code, l.subject_name, SUM(l.debit) AS debit, SUM(l.credit) AS credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.book_id=$b AND v.deleted=0 AND v.status='audited' GROUP BY l.subject_code, l.subject_name ORDER BY l.subject_code", ("$b", book));
-    return Results.Json(new { ok = true, rows });
-});
-// ---------- 四期：员工/角色权限管理 ----------
-app.MapPost("/api/users/create", async (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "users", "add")) return Results.Json(Deny());
-    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
-    var id = Guid.NewGuid().ToString("N");
-    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$t,$by)",
-        ("$id", id), ("$un", b.GetValueOrDefault("username", "")), ("$n", b.GetValueOrDefault("name", "")), ("$h", Hash(b.GetValueOrDefault("password", "123456"))), ("$r", b.GetValueOrDefault("role_id", "")), ("$t", Now()), ("$by", u["username"]));
-    Log((string)u["username"]!, "新建员工", b.GetValueOrDefault("username", ""));
-    return Results.Json(new { ok = true, id });
-});
-app.MapPost("/api/users/password", async (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
-    var target = b.GetValueOrDefault("user_id", (string)u["id"]!);
-    if (target != (string)u["id"]! && !Can(u, "users", "edit")) return Results.Json(Deny());
-    Exec("UPDATE users SET pass_hash=$h, version=version+1, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$t", Now()), ("$id", target));
-    Log((string)u["username"]!, "修改密码", target);
-    return Results.Json(new { ok = true });
-});
-app.MapPost("/api/roles/perms", async (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "roles", "edit")) return Results.Json(Deny());
-    var b = await req.ReadFromJsonAsync<RolePermsBody>();
-    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
-    await writeLock.WaitAsync();
-    try
-    {
-        Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES($id,$n,$t,$by) ON CONFLICT(id) DO UPDATE SET name=$n, version=version+1, updated_at=$t",
-            ("$id", b.RoleId), ("$n", b.RoleName), ("$t", Now()), ("$by", u["username"]));
-        Exec("DELETE FROM role_perms WHERE role_id=$r", ("$r", b.RoleId));
-        foreach (var p in b.Perms ?? new()) Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES($r,$m,$a)", ("$r", b.RoleId), ("$m", p.Module), ("$a", p.Action));
-        Log((string)u["username"]!, "设置角色权限", b.RoleName);
-        return Results.Json(new { ok = true });
-    }
-    finally { writeLock.Release(); }
-});
-app.MapPost("/api/books/assign", async (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "books", "edit")) return Results.Json(Deny());
-    var b = await req.ReadFromJsonAsync<AssignBody>();
-    if (b == null) return Results.Json(new { ok = false, err = "参数错误" });
-    Exec("DELETE FROM book_users WHERE book_id=$b", ("$b", b.BookId));
-    foreach (var uid in b.UserIds ?? new()) Exec("INSERT OR IGNORE INTO book_users(book_id,user_id) VALUES($b,$u)", ("$b", b.BookId), ("$u", uid));
-    Log((string)u["username"]!, "分配账套", b.BookId);
-    return Results.Json(new { ok = true });
-});
-// ---------- 四期：备份快照/接管 ----------
-app.MapGet("/api/backup/snapshot", (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if (!Can(u, "backup", "view")) return Results.Json(Deny());
-    var dest = Path.Combine(dataDir, "snapshot.db");
-    using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
-    return Results.File(File.ReadAllBytes(dest), "application/octet-stream", $"xiazhang-snapshot-{DateTime.Now:yyyyMMdd-HHmmss}.db");
-});
-app.MapPost("/api/backup/restore", async (HttpRequest req) =>
-{
-    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
-    if ((string?)u["role_id"] != "role-admin") return Results.Json(Deny());
-    var dest = Path.Combine(dataDir, "restore.db");
-    await using (var fs = File.Create(dest)) await req.Body.CopyToAsync(fs);
-    Log((string)u["username"]!, "恢复备份", "快照已接收，重启服务器后生效");
-    return Results.Json(new { ok = true, note = "快照已接收，重启服务器后自动接管" });
-});
 Console.WriteLine("==================================================");
 app.Run();
 
