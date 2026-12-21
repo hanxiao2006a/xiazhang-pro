@@ -15,6 +15,7 @@ public partial class MainWindow : Window
     readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(8) };
     string _server = "http://127.0.0.1:8866", _token = "", _user = "", _userId = "";
     long _watermark;
+    List<string> _voucherIds = new(); // 与凭证表格行顺序对应的凭证 id（审核选中用）
 
     public MainWindow() { InitializeComponent(); InitLocal(); }
     SqliteConnection OpenLocal()
@@ -101,20 +102,34 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(_token)) { SyncText.Text = "离线模式，联网登录后同步"; return; }
         try
         {
-            // 推送 Outbox
+            // 推送 Outbox（服务器真正应用了才删除，避免权限被拒时静默丢数据）
             var ob = QueryLocal("SELECT id, payload FROM outbox ORDER BY id");
             foreach (var row in ob)
             {
                 var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/sync/push") { Content = new StringContent((string)row["payload"]!, Encoding.UTF8, "application/json") };
                 req.Headers.Add("X-Token", _token);
                 var r = await _http.SendAsync(req);
-                if (r.IsSuccessStatusCode) ExecLocal("DELETE FROM outbox WHERE id=$id", ("$id", row["id"]));
+                if (!r.IsSuccessStatusCode) continue;
+                try
+                {
+                    var pd = JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement;
+                    if (pd.GetProperty("ok").GetBoolean() && pd.GetProperty("applied").GetInt32() >= 1)
+                        ExecLocal("DELETE FROM outbox WHERE id=$id", ("$id", row["id"]));
+                    else SyncText.Text = "有变更未被服务器接受（可能权限不足），已保留待重试";
+                }
+                catch { }
             }
-            // 拉取增量
-            var req2 = new HttpRequestMessage(HttpMethod.Get, $"{_server}/api/sync/pull?since={_watermark}");
-            req2.Headers.Add("X-Token", _token);
-            var doc = JsonDocument.Parse(await (await _http.SendAsync(req2)).Content.ReadAsStringAsync()).RootElement;
-            if (!doc.GetProperty("ok").GetBoolean()) { SyncText.Text = "同步失败：" + doc.GetProperty("err").GetString(); return; }
+            // 拉取增量（若服务器序号小于本地水位，说明换了服务器/库已重置，从头拉一遍）
+            JsonElement doc = default;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var req2 = new HttpRequestMessage(HttpMethod.Get, $"{_server}/api/sync/pull?since={_watermark}");
+                req2.Headers.Add("X-Token", _token);
+                doc = JsonDocument.Parse(await (await _http.SendAsync(req2)).Content.ReadAsStringAsync()).RootElement;
+                if (!doc.GetProperty("ok").GetBoolean()) { SyncText.Text = "同步失败：" + doc.GetProperty("err").GetString(); return; }
+                if (doc.GetProperty("version").GetInt64() >= _watermark) break;
+                _watermark = 0;
+            }
             ApplyPull(doc.GetProperty("data"));
             _watermark = doc.GetProperty("version").GetInt64();
             ExecLocal("INSERT INTO meta(k,v) VALUES('watermark',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _watermark.ToString()));
@@ -132,7 +147,7 @@ public partial class MainWindow : Window
             {
                 var cols = row.EnumerateObject().Select(p => p.Name).Where(n => n != "updated_at" && n != "updated_by").ToList();
                 var sql = $"INSERT INTO {cache}({string.Join(",", cols)}) VALUES({string.Join(",", cols.Select(c => "$" + c))}) ON CONFLICT(id) DO UPDATE SET {string.Join(",", cols.Where(c => c != "id").Select(c => $"{c}=$" + c))}";
-                var ps = cols.Select(c => ("$" + c, (object?)(row.GetProperty(c).ValueKind == JsonValueKind.Null ? null : row.GetProperty(c).ValueKind == JsonValueKind.Number ? row.GetProperty(c).GetInt64() : row.GetProperty(c).GetString()))).ToArray();
+                var ps = cols.Select(c => ("$" + c, (object?)(row.GetProperty(c).ValueKind == JsonValueKind.Null ? null : row.GetProperty(c).ValueKind == JsonValueKind.Number ? (row.GetProperty(c).TryGetInt64(out var iv) ? (object?)iv : row.GetProperty(c).GetDouble()) : row.GetProperty(c).GetString()))).ToArray(); // 小数金额不能用 GetInt64，会抛错中断同步
                 try { ExecLocal(sql, ps); } catch { }
             }
         }
@@ -157,7 +172,9 @@ public partial class MainWindow : Window
     {
         BooksGrid.ItemsSource = QueryLocal("SELECT company AS 公司, tax_no AS 税号, start_ym AS 启用, standard AS 准则, enabled AS 启用状态 FROM cache_books WHERE deleted=0").Select(d => new { 公司 = d["公司"], 税号 = d["税号"], 启用 = d["启用"], 准则 = d["准则"] }).ToList();
         SubjectsGrid.ItemsSource = QueryLocal("SELECT code AS 编码, name AS 名称, direction AS 方向 FROM cache_subjects WHERE deleted=0 ORDER BY code").Select(d => new { 编码 = d["编码"], 名称 = d["名称"], 方向 = d["方向"] }).ToList();
-        VouchersGrid.ItemsSource = QueryLocal("SELECT vno AS 凭证号, vdate AS 日期, summary AS 摘要, status AS 状态, maker AS 制单 FROM cache_vouchers WHERE deleted=0 ORDER BY vdate DESC").Select(d => new { 凭证号 = d["凭证号"], 日期 = d["日期"], 摘要 = d["摘要"], 状态 = d["状态"], 制单 = d["制单"] }).ToList();
+        var vrows = QueryLocal("SELECT id, vno AS 凭证号, vdate AS 日期, summary AS 摘要, status AS 状态, maker AS 制单 FROM cache_vouchers WHERE deleted=0 ORDER BY vdate DESC");
+        _voucherIds = vrows.Select(d => (string)d["id"]!).ToList();
+        VouchersGrid.ItemsSource = vrows.Select(d => new { 凭证号 = d["凭证号"], 日期 = d["日期"], 摘要 = d["摘要"], 状态 = d["状态"], 制单 = d["制单"] }).ToList();
         ArapGrid.ItemsSource = QueryLocal("SELECT partner_name AS 往来单位, kind AS 类型, amount AS 金额, settled AS 已核销, due_date AS 到期日 FROM cache_arap WHERE deleted=0 ORDER BY due_date").Select(d => new { 往来单位 = d["往来单位"], 类型 = d["类型"], 金额 = d["金额"], 已核销 = d["已核销"], 到期日 = d["到期日"] }).ToList();
         InvGrid.ItemsSource = QueryLocal("SELECT kind AS 类型, inv_no AS 发票号, partner_name AS 往来单位, amount AS 金额, tax AS 税额 FROM cache_invoices WHERE deleted=0 ORDER BY inv_date DESC").Select(d => new { 类型 = d["类型"], 发票号 = d["发票号"], 往来单位 = d["往来单位"], 金额 = d["金额"], 税额 = d["税额"] }).ToList();
         StockGrid.ItemsSource = QueryLocal("SELECT product_name AS 商品, kind AS 类型, qty AS 数量, price AS 单价, mdate AS 日期 FROM cache_stock WHERE deleted=0 ORDER BY mdate DESC").Select(d => new { 商品 = d["商品"], 类型 = d["类型"], 数量 = d["数量"], 单价 = d["单价"], 日期 = d["日期"] }).ToList();
@@ -199,9 +216,22 @@ public partial class MainWindow : Window
     async void OnAuditVoucher(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrEmpty(_token)) { MessageBox.Show("审核需联网（服务器权威操作）"); return; }
-        var rows = QueryLocal("SELECT id FROM cache_vouchers WHERE status='draft' AND deleted=0 ORDER BY vdate DESC LIMIT 1");
-        if (rows.Count == 0) { MessageBox.Show("没有待审核凭证"); return; }
-        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/vouchers/audit") { Content = JsonContent.Create(new { id = (string)rows[0]["id"]! }) };
+        // 审核表格中选中的凭证；未选中时审核最新一张草稿
+        string vid = "";
+        int sel = VouchersGrid.SelectedIndex;
+        if (sel >= 0 && sel < _voucherIds.Count) vid = _voucherIds[sel];
+        if (vid != "")
+        {
+            var st = QueryLocal("SELECT status FROM cache_vouchers WHERE id=$id", ("$id", vid));
+            if (st.Count > 0 && (string?)st[0]["status"] == "audited") { MessageBox.Show("选中的凭证已审核"); return; }
+        }
+        else
+        {
+            var rows = QueryLocal("SELECT id FROM cache_vouchers WHERE status='draft' AND deleted=0 ORDER BY vdate DESC LIMIT 1");
+            if (rows.Count == 0) { MessageBox.Show("没有待审核凭证"); return; }
+            vid = (string)rows[0]["id"]!;
+        }
+        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/vouchers/audit") { Content = JsonContent.Create(new { id = vid }) };
         req.Headers.Add("X-Token", _token);
         await _http.SendAsync(req);
         await SyncAsync();
@@ -219,13 +249,18 @@ public partial class MainWindow : Window
     }
     void OnSettle(object sender, RoutedEventArgs e)
     {
-        var book = CurBook(); var rows = QueryLocal("SELECT id, amount, settled FROM cache_arap WHERE deleted=0 AND amount>settled ORDER BY due_date LIMIT 1");
+        var book = CurBook(); var rows = QueryLocal("SELECT id, partner_id, partner_name, kind, doc_date, due_date, amount, settled, summary FROM cache_arap WHERE deleted=0 AND amount>settled ORDER BY due_date LIMIT 1");
         if (rows.Count == 0) { MessageBox.Show("没有待核销单据"); return; }
-        if (!double.TryParse(SettleAmountBox.Text, out var amt)) { MessageBox.Show("核销金额不正确"); return; }
-        var docId = (string)rows[0]["id"]!; var sid = Guid.NewGuid().ToString("N");
+        if (!double.TryParse(SettleAmountBox.Text, out var amt) || amt <= 0) { MessageBox.Show("核销金额不正确"); return; }
+        var doc = rows[0];
+        double total = Convert.ToDouble(doc["amount"]), settled = Convert.ToDouble(doc["settled"]);
+        if (amt > total - settled) { MessageBox.Show($"核销金额超过未核销余额（剩余 {total - settled:0.00}）"); return; }
+        var docId = (string)doc["id"]!; var sid = Guid.NewGuid().ToString("N");
         ExecLocal("INSERT INTO cache_settle(id,book_id,doc_id,sdate,amount,method,version,deleted) VALUES($id,$b,$d,$dt,$a,'银行',1,0)", ("$id", sid), ("$b", book), ("$d", docId), ("$dt", DateTime.Now.ToString("yyyy-MM-dd")), ("$a", amt));
         ExecLocal("UPDATE cache_arap SET settled=settled+$a WHERE id=$id", ("$a", amt), ("$id", docId));
         QueueChange("settlements", new() { ["id"] = sid, ["book_id"] = book, ["doc_id"] = docId, ["sdate"] = DateTime.Now.ToString("yyyy-MM-dd"), ["amount"] = amt.ToString(), ["method"] = "银行" });
+        // 核销后单据的已核销金额也要同步到服务器，否则其他电脑看到的仍是未核销
+        QueueChange("ar_ap_docs", new() { ["id"] = docId, ["book_id"] = book, ["partner_id"] = (string?)doc["partner_id"] ?? "", ["partner_name"] = (string?)doc["partner_name"] ?? "", ["kind"] = (string?)doc["kind"] ?? "receivable", ["doc_date"] = (string?)doc["doc_date"] ?? "", ["due_date"] = (string?)doc["due_date"] ?? "", ["amount"] = total.ToString(), ["settled"] = (settled + amt).ToString(), ["summary"] = (string?)doc["summary"] ?? "" });
         RefreshGrids();
     }
     void OnNewInvoice(object sender, RoutedEventArgs e)
@@ -264,7 +299,10 @@ public partial class MainWindow : Window
         var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create") { Content = JsonContent.Create(new { username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim(), password = NewPassBox.Text.Trim(), role_id = "" }) };
         req.Headers.Add("X-Token", _token);
         var r = await _http.SendAsync(req);
-        MessageBox.Show(r.IsSuccessStatusCode ? "员工已创建" : "创建失败（需管理员权限）");
+        string msg;
+        try { var d = JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement; msg = d.GetProperty("ok").GetBoolean() ? "员工已创建（默认普通员工角色，可直接登录记账）" : "创建失败：" + (d.TryGetProperty("err", out var er) ? er.GetString() : "服务器拒绝"); }
+        catch { msg = r.IsSuccessStatusCode ? "员工已创建" : "创建失败（服务器错误）"; }
+        MessageBox.Show(msg);
         await SyncAsync();
     }
     async void OnBackup(object sender, RoutedEventArgs e)
@@ -273,6 +311,9 @@ public partial class MainWindow : Window
         var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/backup");
         req.Headers.Add("X-Token", _token);
         var r = await _http.SendAsync(req);
-        MessageBox.Show(r.IsSuccessStatusCode ? "服务器备份完成（备份机可拉取快照）" : "备份失败（需备份权限）");
+        string msg;
+        try { var d = JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement; msg = d.GetProperty("ok").GetBoolean() ? $"服务器备份完成：{d.GetProperty("file").GetString()}（在服务器 xiazhang-pro-data 文件夹）" : "备份失败：" + (d.TryGetProperty("err", out var er) ? er.GetString() : "服务器拒绝"); }
+        catch { msg = r.IsSuccessStatusCode ? "服务器备份完成" : "备份失败（服务器错误）"; }
+        MessageBox.Show(msg);
     }
 }
