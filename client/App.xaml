@@ -5,8 +5,9 @@
     <!-- v0.3.4 界面 1:1 复刻 HTML 版 v0.5.8：以下数值逐项对照其 CSS -->
     <Application.Resources>
         <!-- :root 变量：-side1 #06281c / -side2 #0b4d33 / -accent #22c55e / -bg1 #e8f5ee / -bg2 #f8fafc -->
+        <!-- 导航栏渐变（Han 2026-12-22）：浅色在上面、深色在底部 -->
         <LinearGradientBrush x:Key="NavBrush" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#06281C" Offset="0"/><GradientStop Color="#0B4D33" Offset="1"/>
+            <GradientStop Color="#0B4D33" Offset="0"/><GradientStop Color="#06281C" Offset="1"/>
         </LinearGradientBrush>
         <LinearGradientBrush x:Key="MainBgBrush" StartPoint="0,0" EndPoint="0.55,1">
             <GradientStop Color="#E8F5EE" Offset="0"/><GradientStop Color="#F8FAFC" Offset="1"/>
@@ -163,6 +164,13 @@
                     </Trigger>
                 </ControlTemplate.Triggers>
             </ControlTemplate></Setter.Value></Setter>
+        </Style>
+
+        <!-- 导航分割线：1px 半透明白，左右留边距不贴边（Han 2026-12-22） -->
+        <Style x:Key="NavDivider" TargetType="Border">
+            <Setter Property="Height" Value="1"/>
+            <Setter Property="Background" Value="#26FFFFFF"/>
+            <Setter Property="Margin" Value="18,0,18,0"/>
         </Style>
 
         <!-- .card：白底、圆角16、padding16、margin 12/0、阴影 0 2px 10px rgba(15,23,42,.06) -->

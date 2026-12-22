@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -30,13 +31,17 @@ public partial class MainWindow : Window
     readonly HashSet<string> _perms = new();
     bool _isAdmin;
     List<string> _userIds = new();
-    readonly List<(TextBox code, TextBox dr, TextBox cr)> _extraLines = new();
+    readonly List<(TextBox code, TextBox dr, TextBox cr, TextBox aux)> _extraLines = new();
+    List<string> _assetIds = new(), _auxIds = new();
     DispatcherTimer? _chatTimer;
     string _chatSince = "";
     List<string> _chatFileIds = new();
     bool Can(string module, string action) => _isAdmin || _perms.Contains(module + ":" + action);
+    // 自定义快捷键：按钮标识 -> (组合, 按钮名称, 板块)，存本地 meta 表 custom_shortcuts
+    readonly Dictionary<string, (string combo, string name, string page)> _customKeys = new();
+    ButtonBase? _lastRightBtn; DateTime _lastRightTime; bool _shortcutDialogOpen;
 
-    public MainWindow() { InitializeComponent(); InitLocal(); InitMonths(); ApplySavedTheme(); }
+    public MainWindow() { InitializeComponent(); InitLocal(); InitMonths(); ApplySavedTheme(); LoadCustomShortcuts(); PreviewKeyDown += OnShortcutKey; PreviewMouseRightButtonDown += OnButtonRightDoubleClick; }
     string Pw() => PassTextBox.Visibility == Visibility.Visible ? PassTextBox.Text : PassBox.Password;
     void InitMonths()
     {
@@ -84,9 +89,18 @@ public partial class MainWindow : Window
         CREATE TABLE IF NOT EXISTS cache_payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT, version INTEGER, deleted INTEGER);
         CREATE TABLE IF NOT EXISTS cache_periods(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, locked INTEGER, transfer_voucher_id TEXT, closed_by TEXT, closed_at TEXT, version INTEGER, deleted INTEGER);
         CREATE TABLE IF NOT EXISTS cache_user_perms(user_id TEXT, module TEXT, action TEXT);
+        CREATE TABLE IF NOT EXISTS cache_assets(id TEXT PRIMARY KEY, book_id TEXT, code TEXT, name TEXT, category TEXT, original REAL, residual_rate REAL, years REAL, method TEXT, start_ym TEXT, dept TEXT, status TEXT, accum_dep REAL, disposed_ym TEXT, disposal_income REAL, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_asset_depr(id TEXT PRIMARY KEY, book_id TEXT, asset_id TEXT, ym TEXT, amount REAL, voucher_id TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_bank_stmt(id TEXT PRIMARY KEY, book_id TEXT, subject_code TEXT, entry_date TEXT, summary TEXT, income REAL, expense REAL, balance REAL, matched INTEGER, matched_line_id TEXT, source TEXT, version INTEGER, deleted INTEGER);
+        CREATE TABLE IF NOT EXISTS cache_aux_items(id TEXT PRIMARY KEY, book_id TEXT, category TEXT, code TEXT, name TEXT, version INTEGER, deleted INTEGER);
         """);
         if (QueryLocal("SELECT name FROM pragma_table_info('cache_subjects') WHERE name='opening'").Count == 0)
             ExecLocal("ALTER TABLE cache_subjects ADD COLUMN opening REAL DEFAULT 0");
+        if (QueryLocal("SELECT name FROM pragma_table_info('cache_subjects') WHERE name='aux_category'").Count == 0)
+            ExecLocal("ALTER TABLE cache_subjects ADD COLUMN aux_category TEXT DEFAULT ''");
+        foreach (var col in new[] { "aux_category", "aux_item_id", "aux_item_name" })
+            if (QueryLocal($"SELECT name FROM pragma_table_info('cache_lines') WHERE name='{col}'").Count == 0)
+                ExecLocal($"ALTER TABLE cache_lines ADD COLUMN {col} TEXT DEFAULT ''");
         var m = QueryLocal("SELECT v FROM meta WHERE k='watermark'");
         _watermark = m.Count > 0 ? long.Parse((string)m[0]["v"]!) : 0;
         var s = QueryLocal("SELECT v FROM meta WHERE k='server'");
@@ -144,10 +158,11 @@ public partial class MainWindow : Window
         WhoText.Text = $"{nm}（{role}）";
         RefreshGrids();
         ShowPage("home");
+        StartLan();
         Dispatcher.BeginInvoke(new Action(MaybeShowCacheBackupPrompt), DispatcherPriority.Background);
     }
     void OnLogout(object sender, RoutedEventArgs e)
-    { _token = ""; MainPanel.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible; }
+    { StopLan(); _token = ""; MainPanel.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible; }
 
     async void OnSync(object sender, RoutedEventArgs e) => await SyncAsync();
     async Task SyncAsync()
@@ -205,7 +220,7 @@ public partial class MainWindow : Window
                 try { ExecLocal(sql, ps); } catch { }
             }
         }
-        Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers"); Upsert("ar_ap_docs", "cache_arap"); Upsert("settlements", "cache_settle"); Upsert("invoices", "cache_invoices"); Upsert("products", "cache_products"); Upsert("stock_moves", "cache_stock"); Upsert("payroll", "cache_payroll"); Upsert("periods", "cache_periods");
+        Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers"); Upsert("ar_ap_docs", "cache_arap"); Upsert("settlements", "cache_settle"); Upsert("invoices", "cache_invoices"); Upsert("products", "cache_products"); Upsert("stock_moves", "cache_stock"); Upsert("payroll", "cache_payroll"); Upsert("periods", "cache_periods"); Upsert("fixed_assets", "cache_assets"); Upsert("asset_depr", "cache_asset_depr"); Upsert("bank_statements", "cache_bank_stmt"); Upsert("aux_items", "cache_aux_items");
         if (data.TryGetProperty("user_perms", out var ups))
         {
             ExecLocal("DELETE FROM cache_user_perms");
@@ -217,10 +232,13 @@ public partial class MainWindow : Window
         {
             ExecLocal("DELETE FROM cache_lines");
             foreach (var ln in lines.EnumerateArray())
-                ExecLocal("INSERT INTO cache_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary) VALUES($id,$v,$c,$n,$d,$cr,$s)",
+                ExecLocal("INSERT INTO cache_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$d,$cr,$s,$ac,$ai,$an)",
                     ("$id", ln.GetProperty("id").GetString()), ("$v", ln.GetProperty("voucher_id").GetString()),
                     ("$c", ln.GetProperty("subject_code").GetString()), ("$n", ln.GetProperty("subject_name").GetString()),
-                    ("$d", ln.GetProperty("debit").GetDouble()), ("$cr", ln.GetProperty("credit").GetDouble()), ("$s", ln.GetProperty("summary").GetString()));
+                    ("$d", ln.GetProperty("debit").GetDouble()), ("$cr", ln.GetProperty("credit").GetDouble()), ("$s", ln.GetProperty("summary").GetString()),
+                    ("$ac", ln.TryGetProperty("aux_category", out var ac) && ac.ValueKind == JsonValueKind.String ? ac.GetString() : ""),
+                    ("$ai", ln.TryGetProperty("aux_item_id", out var ai) && ai.ValueKind == JsonValueKind.String ? ai.GetString() : ""),
+                    ("$an", ln.TryGetProperty("aux_item_name", out var an) && an.ValueKind == JsonValueKind.String ? an.GetString() : ""));
         }
     }
     void QueueChange(string table, Dictionary<string, string> fields, bool deleted = false, object? lines = null)
@@ -262,8 +280,8 @@ public partial class MainWindow : Window
         RefreshHome(cur, curRow);
         RefreshBooks(books, cur);
         RefreshAssign();
-        SubjectsGrid.ItemsSource = QueryLocal("SELECT code, name, direction, COALESCE(opening,0) AS opening FROM cache_subjects WHERE deleted=0 AND book_id=$b ORDER BY code", ("$b", cur))
-            .Select(d => new { 编码 = d["code"], 名称 = d["name"], 类别 = SubjCat((string?)d["code"] ?? ""), 方向 = d["direction"], 期初余额 = Money(d["opening"]) }).ToList();
+        SubjectsGrid.ItemsSource = QueryLocal("SELECT code, name, direction, COALESCE(opening,0) AS opening, COALESCE(aux_category,'') AS aux_category FROM cache_subjects WHERE deleted=0 AND book_id=$b ORDER BY code", ("$b", cur))
+            .Select(d => new { 编码 = d["code"], 名称 = d["name"], 类别 = SubjCat((string?)d["code"] ?? ""), 方向 = d["direction"], 期初余额 = Money(d["opening"]), 辅助核算 = (string?)d["aux_category"] is { Length: > 0 } ac ? ac : "无" }).ToList();
         SubjectTitle.Text = $"科目表（{(string?)curRow?["standard"] ?? "小企业会计准则"}）";
         var vrows = QueryLocal("SELECT v.id, v.vno, v.vdate, v.summary, v.status, v.maker, (SELECT COUNT(*) FROM cache_lines l WHERE l.voucher_id=v.id) AS nlines, (SELECT COALESCE(SUM(debit),0) FROM cache_lines l WHERE l.voucher_id=v.id) AS amt FROM cache_vouchers v WHERE v.deleted=0 AND v.book_id=$b ORDER BY v.vdate DESC", ("$b", cur));
         _voucherIds = vrows.Select(d => (string)d["id"]!).ToList();
@@ -283,6 +301,7 @@ public partial class MainWindow : Window
         UsersGrid.ItemsSource = users.Select(d => new { 账号 = d["username"], 姓名 = d["name"], 角色 = (string?)d["role_id"] == "role-admin" ? "管理员" : "员工", 权限 = (string?)d["role_id"] == "role-admin" ? "全部" : "记账", 状态 = Convert.ToInt64(d["enabled"] ?? 1L) == 1 ? "启用" : "停用" }).ToList();
         RefreshBalance(cur);
         RefreshReports(cur);
+        RefreshAssets(cur); RefreshCashier(cur); RefreshAux(cur);
         RefreshCloseStatus(cur);
         ApplyPermGating();
         var lockedNow = PeriodLockedLocal(cur, _curMonth);
@@ -435,12 +454,13 @@ public partial class MainWindow : Window
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
         string code = SubjCodeBox.Text.Trim(), name = SubjNameBox.Text.Trim(), dir = SubjDirBox.Text.Trim() == "贷" ? "贷" : "借";
         double.TryParse(SubjOpeningBox.Text, out var opening);
+        string auxCat = SubjAuxBox.Text.Trim() == "无" ? "" : SubjAuxBox.Text.Trim();
         if (code == "" || name == "") { MessageBox.Show("请输入科目编码和名称"); return; }
         var exist = QueryLocal("SELECT id FROM cache_subjects WHERE book_id=$b AND code=$c AND deleted=0", ("$b", book), ("$c", code));
         string id = exist.Count > 0 ? (string)exist[0]["id"]! : Guid.NewGuid().ToString("N");
-        if (exist.Count > 0) ExecLocal("UPDATE cache_subjects SET name=$n, direction=$d, opening=$o WHERE id=$id", ("$n", name), ("$d", dir), ("$o", opening), ("$id", id));
-        else ExecLocal("INSERT INTO cache_subjects(id,book_id,code,name,direction,opening,version,deleted) VALUES($id,$b,$c,$n,$d,$o,1,0)", ("$id", id), ("$b", book), ("$c", code), ("$n", name), ("$d", dir), ("$o", opening));
-        QueueChange("subjects", new() { ["id"] = id, ["book_id"] = book, ["code"] = code, ["name"] = name, ["direction"] = dir, ["opening"] = opening.ToString() });
+        if (exist.Count > 0) ExecLocal("UPDATE cache_subjects SET name=$n, direction=$d, opening=$o, aux_category=$ac WHERE id=$id", ("$n", name), ("$d", dir), ("$o", opening), ("$ac", auxCat), ("$id", id));
+        else ExecLocal("INSERT INTO cache_subjects(id,book_id,code,name,direction,opening,aux_category,version,deleted) VALUES($id,$b,$c,$n,$d,$o,$ac,1,0)", ("$id", id), ("$b", book), ("$c", code), ("$n", name), ("$d", dir), ("$o", opening), ("$ac", auxCat));
+        QueueChange("subjects", new() { ["id"] = id, ["book_id"] = book, ["code"] = code, ["name"] = name, ["direction"] = dir, ["opening"] = opening.ToString(), ["aux_category"] = auxCat });
         RefreshGrids();
     }
     string SubjNameOf(string book, string code)
@@ -454,8 +474,9 @@ public partial class MainWindow : Window
         var code = new TextBox { Width = 200, ToolTip = "科目编码" };
         var dr = new TextBox { Width = 140, ToolTip = "借方金额", Margin = new Thickness(10, 0, 0, 0) };
         var cr = new TextBox { Width = 140, ToolTip = "贷方金额", Margin = new Thickness(10, 0, 0, 0) };
+        var aux = new TextBox { Width = 170, ToolTip = "辅助项（如 销售部）", Margin = new Thickness(10, 0, 0, 0) };
         var del = new Button { Content = "✕", Margin = new Thickness(10, 0, 0, 0) };
-        var entry = (code, dr, cr);
+        var entry = (code, dr, cr, aux);
         del.Click += (_, _) => { VLinesPanel.Children.Remove(row); _extraLines.Remove(entry); UpdateVBalance(); };
         code.TextChanged += (_, _) => UpdateVBalance();
         dr.TextChanged += (_, _) => UpdateVBalance();
@@ -466,6 +487,8 @@ public partial class MainWindow : Window
         row.Children.Add(dr);
         row.Children.Add(new TextBlock { Text = "贷方", Style = (Style)FindResource("FieldLabel"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) });
         row.Children.Add(cr);
+        row.Children.Add(new TextBlock { Text = "辅助项", Style = (Style)FindResource("FieldLabel"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) });
+        row.Children.Add(aux);
         row.Children.Add(del);
         VLinesPanel.Children.Add(row);
         _extraLines.Add(entry);
@@ -475,7 +498,7 @@ public partial class MainWindow : Window
     {
         double td = 0, tc = 0;
         if (double.TryParse(VAmountBox.Text, out var amt)) { td += amt; tc += amt; }
-        foreach (var (_, dr, cr) in _extraLines)
+        foreach (var (_, dr, cr, _) in _extraLines)
         {
             if (double.TryParse(dr.Text, out var d)) td += d;
             if (double.TryParse(cr.Text, out var c)) tc += c;
@@ -488,19 +511,19 @@ public partial class MainWindow : Window
     {
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
         if (PeriodLockedLocal(book, _curMonth)) { MessageBox.Show(_curMonth + " 已结账锁定，不能录入凭证。请先由管理员反结账。"); return; }
-        var lineRows = new List<(string code, double dr, double cr)>();
+        var lineRows = new List<(string code, double dr, double cr, string aux)>();
         if (double.TryParse(VAmountBox.Text, out var amt) && amt > 0)
         {
             if (VDebitBox.Text.Trim() == "" || VCreditBox.Text.Trim() == "") { MessageBox.Show("请填借方、贷方科目编码"); return; }
-            lineRows.Add((VDebitBox.Text.Trim(), amt, 0));
-            lineRows.Add((VCreditBox.Text.Trim(), 0, amt));
+            lineRows.Add((VDebitBox.Text.Trim(), amt, 0, VDebitAuxBox.Text.Trim()));
+            lineRows.Add((VCreditBox.Text.Trim(), 0, amt, VCreditAuxBox.Text.Trim()));
         }
-        foreach (var (code, dr, cr) in _extraLines)
+        foreach (var (code, dr, cr, aux) in _extraLines)
         {
             double.TryParse(dr.Text, out var d); double.TryParse(cr.Text, out var c);
             if (code.Text.Trim() == "" && d == 0 && c == 0) continue;
             if (code.Text.Trim() == "") { MessageBox.Show("附加分录行科目编码不能为空"); return; }
-            lineRows.Add((code.Text.Trim(), d, c));
+            lineRows.Add((code.Text.Trim(), d, c, aux.Text.Trim()));
         }
         if (lineRows.Count < 2) { MessageBox.Show("请填金额与借贷科目（或点「+ 加一行」录多行分录）"); return; }
         double td = lineRows.Sum(l => l.dr), tc = lineRows.Sum(l => l.cr);
@@ -512,15 +535,21 @@ public partial class MainWindow : Window
         string vdate = ym == DateTime.Now.ToString("yyyy-MM") ? DateTime.Now.ToString("yyyy-MM-dd") : ym + "-01";
         ExecLocal("INSERT INTO cache_vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,deleted) VALUES($id,$b,$ym,$vno,$d,$s,'draft',$m,'',1,0)",
             ("$id", id), ("$b", book), ("$ym", ym), ("$vno", vno), ("$d", vdate), ("$s", VSummaryBox.Text.Trim()), ("$m", _user));
-        var lines = lineRows.Select(l => new Dictionary<string, string>
+        var lines = lineRows.Select(l =>
         {
-            ["id"] = Guid.NewGuid().ToString("N"), ["subject_code"] = l.code, ["subject_name"] = SubjNameOf(book, l.code),
-            ["debit"] = l.dr.ToString(), ["credit"] = l.cr.ToString(), ["summary"] = VSummaryBox.Text.Trim()
+            var (ac, ai) = AuxOf(book, l.code, l.aux);
+            return new Dictionary<string, string>
+            {
+                ["id"] = Guid.NewGuid().ToString("N"), ["subject_code"] = l.code, ["subject_name"] = SubjNameOf(book, l.code),
+                ["debit"] = l.dr.ToString(), ["credit"] = l.cr.ToString(), ["summary"] = VSummaryBox.Text.Trim(),
+                ["aux_category"] = ac, ["aux_item_id"] = ai, ["aux_item_name"] = l.aux
+            };
         }).ToArray();
         foreach (var ln in lines)
-            ExecLocal("INSERT INTO cache_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary) VALUES($id,$v,$c,$n,$dr,$cr,$s)",
+            ExecLocal("INSERT INTO cache_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$dr,$cr,$s,$ac,$ai,$an)",
                 ("$id", ln["id"]), ("$v", id), ("$c", ln["subject_code"]), ("$n", ln["subject_name"]),
-                ("$dr", double.Parse(ln["debit"])), ("$cr", double.Parse(ln["credit"])), ("$s", ln["summary"]));
+                ("$dr", double.Parse(ln["debit"])), ("$cr", double.Parse(ln["credit"])), ("$s", ln["summary"]),
+                ("$ac", ln["aux_category"]), ("$ai", ln["aux_item_id"]), ("$an", ln["aux_item_name"]));
         QueueChange("vouchers", new() { ["id"] = id, ["book_id"] = book, ["ym"] = ym, ["vno"] = vno, ["vdate"] = vdate, ["summary"] = VSummaryBox.Text.Trim(), ["status"] = "draft", ["maker"] = _user }, lines: lines);
         VLinesPanel.Children.Clear(); _extraLines.Clear(); VBalanceText.Text = "";
         RefreshGrids();
@@ -641,7 +670,7 @@ public partial class MainWindow : Window
     }
 
     // ---------- v0.3.4 界面复刻：导航与页面 ----------
-    static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll" };
+    static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll", "assets", "cashier", "aux" };
     FrameworkElement PageEl(string key) => (FrameworkElement)FindName("Page" + char.ToUpper(key[0]) + key[1..]);
     void ShowPage(string key)
     {
@@ -650,9 +679,14 @@ public partial class MainWindow : Window
         foreach (var child in NavPanel.Children)
             if (child is RadioButton rb) rb.IsChecked = (string)rb.Tag == key;
         if (key == "logs") OnRefreshLogs(this, new RoutedEventArgs());
-        if (key == "chat") { _ = RefreshChatAsync(); StartChatTimer(); }
+        if (key == "chat") { _ = RefreshChatAsync(); StartChatTimer(); StartLan(); _ = RefreshWifiStatusAsync(); RefreshLanUi(); }
         if (key == "report") RefreshReports(CurBook());
         if (key == "close") RefreshCloseStatus(CurBook());
+        if (key == "settings") _ = RefreshWifiStatusAsync();
+        if (key == "settings" || key == "help") RefreshCustomShortcutLists();
+        if (key == "assets") RefreshAssets(CurBook());
+        if (key == "cashier") RefreshCashier(CurBook());
+        if (key == "aux") RefreshAux(CurBook());
     }
     void OnNav(object sender, RoutedEventArgs e) { if (sender is RadioButton rb) ShowPage((string)rb.Tag); }
     void OnQCard(object sender, RoutedEventArgs e) { if (sender is Button b) ShowPage((string)b.Tag); }
@@ -660,6 +694,9 @@ public partial class MainWindow : Window
     void OnGoArap(object sender, RoutedEventArgs e) => ShowPage("arap");
     void OnGoStock(object sender, RoutedEventArgs e) => ShowPage("stock");
     void OnGoPayroll(object sender, RoutedEventArgs e) => ShowPage("payroll");
+    void OnGoAssets(object sender, RoutedEventArgs e) => ShowPage("assets");
+    void OnGoCashier(object sender, RoutedEventArgs e) => ShowPage("cashier");
+    void OnGoAux(object sender, RoutedEventArgs e) => ShowPage("aux");
     void OnGoBookset(object sender, RoutedEventArgs e) => ShowPage("bookset");
     void OnGoSettings(object sender, RoutedEventArgs e) => ShowPage("settings");
     void OnGoTheme(object sender, RoutedEventArgs e) => ShowPage("theme");
@@ -863,7 +900,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) { ResetAdminMsg.Text = "重置失败：" + ex.Message; }
     }
-    // 主题（照 HTML THEMES 5 种）
+    // 主题 12 色（Han 2026-12-22：原 5 色保留，新增深海蓝/翡翠绿/酒红/紫罗兰/金黄/粉红/石墨灰）
+    // 每套：侧栏深/浅色、强调色、页面背景渐变起/止；导航栏应用时浅色在上、深色在下
     static readonly Dictionary<string, (string, string, string, string, string)> Themes = new()
     {
         ["green"] = ("#06281C", "#0B4D33", "#22C55E", "#D9F2E3", "#F4FAF6"),
@@ -871,26 +909,313 @@ public partial class MainWindow : Window
         ["purple"] = ("#2E1065", "#7C3AED", "#C084FC", "#EDE9FE", "#F5F3FF"),
         ["black"] = ("#0F172A", "#334155", "#FBBF24", "#E2E8F0", "#F8FAFC"),
         ["orange"] = ("#431407", "#C2410C", "#FB923C", "#FFEDD5", "#FFF7ED"),
+        ["ocean"] = ("#042F3E", "#0E7490", "#22D3EE", "#CFFAFE", "#ECFEFF"),
+        ["emerald"] = ("#022C22", "#047857", "#34D399", "#D1FAE5", "#ECFDF5"),
+        ["wine"] = ("#3B0A14", "#9F1239", "#FB7185", "#FFE4E6", "#FFF1F2"),
+        ["violet"] = ("#3B0764", "#A21CAF", "#E879F9", "#FAE8FF", "#FDF4FF"),
+        ["amber"] = ("#451A03", "#D97706", "#FBBF24", "#FEF3C7", "#FFFBEB"),
+        ["pink"] = ("#500724", "#DB2777", "#F9A8D4", "#FCE7F3", "#FDF2F8"),
+        ["slate"] = ("#111827", "#4B5563", "#D1D5DB", "#E5E7EB", "#F9FAFB"),
     };
-    void ApplyTheme(string id)
+    static readonly Dictionary<string, string> ThemeNames = new()
+    {
+        ["green"] = "深绿", ["blue"] = "深蓝", ["purple"] = "紫晶", ["black"] = "墨黑",
+        ["orange"] = "暖橙", ["ocean"] = "深海蓝", ["emerald"] = "翡翠绿", ["wine"] = "酒红",
+        ["violet"] = "紫罗兰", ["amber"] = "金黄", ["pink"] = "粉红", ["slate"] = "石墨灰",
+    };
+    // 主题页选中标记：选中色块加深色描边框 + 「当前主题」文字（描边厚度 XAML 预留 3，切换不跳动）
+    void MarkTheme(string id)
+    {
+        foreach (var child in ThemeGrid.Children)
+            if (child is Button b)
+                b.BorderBrush = new SolidColorBrush((string)b.Tag == id
+                    ? (Color)ColorConverter.ConvertFromString("#111827") : Colors.Transparent);
+        ThemeCurrent.Text = "当前主题：" + (ThemeNames.TryGetValue(id, out var n) ? n : id);
+    }
+    // 渐变方向 8 个 + 形式四种（Han 2026-12-22）：方向为浅色→深色流向，默认上→下（浅上深下）
+    string _themeId = "green", _gradDir = "down", _gradForm = "linear";
+    double _navAlpha = 100; // 导航栏背景透明度 %（Han 2026-12-22：设置里可调，默认不透明）
+    static readonly Dictionary<string, (string, double, double, double, double)> GradDirs = new()
+    {
+        ["down"] = ("上→下", 0.5, 0, 0.5, 1), ["up"] = ("下→上", 0.5, 1, 0.5, 0),
+        ["right"] = ("左→右", 0, 0.5, 1, 0.5), ["left"] = ("右→左", 1, 0.5, 0, 0.5),
+        ["dr"] = ("左上→右下", 0, 0, 1, 1), ["dl"] = ("右上→左下", 1, 0, 0, 1),
+        ["ur"] = ("左下→右上", 0, 1, 1, 0), ["ul"] = ("右下→左上", 1, 1, 0, 0),
+    };
+    static readonly Dictionary<string, string> GradForms = new()
+    {
+        ["linear"] = "线性渐变", ["radial"] = "径向渐变", ["diagonal"] = "对角渐变", ["band"] = "双色带渐变",
+    };
+    // 按当前方向+形式生成导航栏画刷：Item2 浅色、Item1 深色
+    Brush MakeNavBrush((string, string, string, string, string) t)
+    {
+        Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
+        var light = C(t.Item2); var dark = C(t.Item1);
+        var d = GradDirs.TryGetValue(_gradDir, out var v) ? v : GradDirs["down"];
+        if (_gradForm == "radial")
+        {
+            // 径向：方向决定中心位置（起点向中心收拢），中心浅色向外扩散到深色
+            var center = new Point(0.5 + (d.Item2 - 0.5) * 0.7, 0.5 + (d.Item3 - 0.5) * 0.7);
+            var rb = new RadialGradientBrush { Center = center, GradientOrigin = center, RadiusX = 1.1, RadiusY = 0.85 };
+            rb.GradientStops.Add(new GradientStop(light, 0));
+            rb.GradientStops.Add(new GradientStop(dark, 1));
+            rb.Opacity = Math.Clamp(_navAlpha, 0, 100) / 100; // 只透背景，文字图标不受影响
+            return rb;
+        }
+        var dir = d;
+        if (_gradForm == "diagonal")
+        {
+            // 对角：正向转成同走向的斜向，斜向保持不变
+            var key = _gradDir switch { "down" => "dr", "up" => "ul", "right" => "dr", "left" => "dl", _ => _gradDir };
+            dir = GradDirs[key];
+        }
+        var lb = new LinearGradientBrush { StartPoint = new Point(dir.Item2, dir.Item3), EndPoint = new Point(dir.Item4, dir.Item5) };
+        lb.GradientStops.Add(new GradientStop(light, 0));
+        if (_gradForm == "band") lb.GradientStops.Add(new GradientStop(dark, 0.5)); // 双色带：浅→深→浅三段
+        lb.GradientStops.Add(new GradientStop(_gradForm == "band" ? light : dark, 1));
+        lb.Opacity = Math.Clamp(_navAlpha, 0, 100) / 100; // 只透背景，文字图标不受影响
+        return lb;
+    }
+    void MarkGradient()
+    {
+        void Mark(UniformGrid grid, string cur)
+        {
+            foreach (var child in grid.Children)
+                if (child is Button b)
+                {
+                    bool sel = (string)b.Tag == cur;
+                    b.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(sel ? "#3730A3" : "#FFFFFF"));
+                    b.Foreground = new SolidColorBrush(sel ? Colors.White : (Color)ColorConverter.ConvertFromString("#3730A3"));
+                }
+        }
+        Mark(GradDirGrid, _gradDir);
+        Mark(GradFormGrid, _gradForm);
+        GradCurrent.Text = "当前渐变：" + GradDirs[_gradDir].Item1 + " · " + GradForms[_gradForm];
+    }
+    void ApplyGradient()
+    {
+        if (Themes.TryGetValue(_themeId, out var t))
+            Application.Current.Resources["NavBrush"] = MakeNavBrush(t);
+        MarkGradient();
+    }
+// 极简风格图标（Han 2026-12-22）：单色线条/简约符号替代彩色 emoji，颜色跟随主题强调色
+    static readonly Dictionary<string, string> MinimalIcons = new()
+    {
+        ["home"] = "⌂", ["bookset"] = "▣", ["voucher"] = "✎", ["ledger"] = "▤",
+        ["report"] = "◔", ["invoice"] = "▭", ["subject"] = "◈", ["close"] = "◉",
+        ["users"] = "◍", ["logs"] = "☰", ["chat"] = "✉", ["settings"] = "⚙",
+        ["theme"] = "◑", ["help"] = "?", ["assets"] = "▦", ["cashier"] = "▥", ["aux"] = "◧",
+    };
+    readonly Dictionary<string, string> _defaultIcons = new();
+    bool _applyingMinimalIcon;
+    void ApplyMinimalIcon(bool on)
+    {
+        _applyingMinimalIcon = true;
+        MinimalIconCheck.IsChecked = on;
+        _applyingMinimalIcon = false;
+        foreach (var child in NavPanel.Children)
+        {
+            if (child is not RadioButton rb || rb.Content is not StackPanel sp || sp.Children.Count == 0) continue;
+            if (sp.Children[0] is not TextBlock icon) continue;
+            var tag = (string)rb.Tag;
+            if (!_defaultIcons.ContainsKey(tag)) _defaultIcons[tag] = icon.Text;
+            if (on && MinimalIcons.TryGetValue(tag, out var sym))
+            {
+                icon.Text = sym;
+                icon.FontSize = 18;
+                icon.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+            }
+            else
+            {
+                icon.Text = _defaultIcons[tag];
+                icon.FontSize = 16;
+                icon.ClearValue(TextBlock.ForegroundProperty);
+            }
+        }
+    }
+    void OnMinimalIconToggle(object sender, RoutedEventArgs e)
+    {
+        if (_applyingMinimalIcon) return;
+        bool on = MinimalIconCheck.IsChecked == true;
+        ApplyMinimalIcon(on);
+        ExecLocal("INSERT INTO meta(k,v) VALUES('minimalicon',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", on ? "1" : "0"));
+    }
+    void OnGradDir(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || !GradDirs.ContainsKey((string)b.Tag)) return;
+        _gradDir = (string)b.Tag;
+        ApplyGradient();
+        ExecLocal("INSERT INTO meta(k,v) VALUES('graddir',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _gradDir));
+    }
+    void OnGradForm(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || !GradForms.ContainsKey((string)b.Tag)) return;
+        _gradForm = (string)b.Tag;
+        ApplyGradient();
+        ExecLocal("INSERT INTO meta(k,v) VALUES('gradform',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _gradForm));
+    }
+    void ApplyTheme(string id, bool resetBg = true)
     {
         if (!Themes.TryGetValue(id, out var t)) return;
+        _themeId = id;
         Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
         var res = Application.Current.Resources;
-        res["NavBrush"] = new LinearGradientBrush(C(t.Item1), C(t.Item2), 90);
+        // 导航栏渐变：按所选方向+形式生成（默认上→下线性，浅色在上、深色在底）
+        res["NavBrush"] = MakeNavBrush(t);
+
         res["LoginBgBrush"] = new LinearGradientBrush(C(t.Item1), C(t.Item2), 65);
         res["AccentBrush"] = new SolidColorBrush(C(t.Item3));
-        res["MainBgBrush"] = new LinearGradientBrush(C(t.Item4), C(t.Item5), 65);
+        // 点选主题恢复主题背景（Han 2026-12-22：自定义背景与 12 主题并存）；启动恢复时不覆盖已保存的自定义背景
+        if (resetBg) { _bgMode = "theme"; SaveBg(); }
+        res["MainBgBrush"] = _bgMode == "theme"
+            ? new LinearGradientBrush(C(t.Item4), C(t.Item5), 65)
+            : MakeCustomBgBrush();
+        MarkTheme(id);
+        MarkGradient();
+        MarkBg();
         ExecLocal("INSERT INTO meta(k,v) VALUES('theme',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", id));
+    }
+    // 自定义背景色（Han 2026-12-22）：纯色或渐变起止两色覆盖页面主区背景，本机保存重启恢复
+    string _bgMode = "theme", _bgStart = "#D9F2E3", _bgEnd = "#F4FAF6"; // theme/solid/gradient
+    Brush MakeCustomBgBrush()
+    {
+        Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
+        return _bgMode == "gradient"
+            ? new LinearGradientBrush(C(_bgStart), C(_bgEnd), 65)
+            : new SolidColorBrush(C(_bgStart));
+    }
+    void SaveBg()
+    {
+        ExecLocal("INSERT INTO meta(k,v) VALUES('bgmode',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _bgMode));
+        ExecLocal("INSERT INTO meta(k,v) VALUES('bgstart',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _bgStart));
+        ExecLocal("INSERT INTO meta(k,v) VALUES('bgend',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _bgEnd));
+    }
+    static bool TryParseHex(string? s, out string hex)
+    {
+        hex = "";
+        s = (s ?? "").Trim().TrimStart('#');
+        if (s.Length == 3) s = string.Concat(s.Select(ch => new string(ch, 2))); // #RGB 展开
+        if (s.Length != 6 || !s.All(Uri.IsHexDigit)) return false;
+        hex = "#" + s.ToUpperInvariant();
+        return true;
+    }
+    static double Luminance(string hex)
+    {
+        var c = (Color)ColorConverter.ConvertFromString(hex);
+        return (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0;
+    }
+    void MarkBg()
+    {
+        foreach (var child in BgModeGrid.Children)
+            if (child is Button b)
+            {
+                bool sel = (string)b.Tag == _bgMode;
+                b.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(sel ? "#3730A3" : "#FFFFFF"));
+                b.Foreground = new SolidColorBrush(sel ? Colors.White : (Color)ColorConverter.ConvertFromString("#3730A3"));
+            }
+        BgStartHex.Text = _bgStart; BgEndHex.Text = _bgEnd;
+        BgStartSwatch.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(_bgStart));
+        BgEndSwatch.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(_bgEnd));
+        BgCurrent.Text = _bgMode switch
+        {
+            "solid" => $"当前背景：自定义纯色 {_bgStart}",
+            "gradient" => $"当前背景：自定义渐变 {_bgStart} → {_bgEnd}",
+            _ => "当前背景：主题背景（" + (ThemeNames.TryGetValue(_themeId, out var n) ? n : _themeId) + "）",
+        };
+        bool dark = _bgMode != "theme" &&
+            (Luminance(_bgStart) < 0.35 || (_bgMode == "gradient" && Luminance(_bgEnd) < 0.35));
+        BgWarn.Visibility = dark ? Visibility.Visible : Visibility.Collapsed;
+        if (dark) BgWarn.Text = "⚠ 背景色较深，卡片外的文字可能看不清，建议改选浅色背景。";
+    }
+    void ApplyCustomBg()
+    {
+        Application.Current.Resources["MainBgBrush"] = MakeCustomBgBrush(); // 预览卡绑定同一资源，同步呈现
+        SaveBg();
+        MarkBg();
+    }
+    void OnBgMode(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b) return;
+        _bgMode = (string)b.Tag;
+        ApplyCustomBg();
+    }
+    void OnBgStartApply(object sender, RoutedEventArgs e)
+    {
+        if (!TryParseHex(BgStartHex.Text, out var hex))
+        { MessageBox.Show("起始色格式不对，请填十六进制颜色，如 #D9F2E3。", "自定义背景色"); return; }
+        _bgStart = hex;
+        if (_bgMode == "theme") _bgMode = "solid";
+        ApplyCustomBg();
+    }
+    void OnBgEndApply(object sender, RoutedEventArgs e)
+    {
+        if (!TryParseHex(BgEndHex.Text, out var hex))
+        { MessageBox.Show("结束色格式不对，请填十六进制颜色，如 #F4FAF6。", "自定义背景色"); return; }
+        _bgEnd = hex;
+        _bgMode = "gradient";
+        ApplyCustomBg();
+    }
+    void OnBgPalette(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || !TryParseHex((string)b.Tag, out var hex)) return;
+        if (BgTargetEnd.IsChecked == true) { _bgEnd = hex; _bgMode = "gradient"; }
+        else { _bgStart = hex; if (_bgMode == "theme") _bgMode = "solid"; }
+        ApplyCustomBg();
+    }
+    void OnBgRestoreTheme(object sender, RoutedEventArgs e)
+    {
+        _bgMode = "theme";
+        SaveBg();
+        if (Themes.TryGetValue(_themeId, out var t))
+        {
+            Color C(string h) => (Color)ColorConverter.ConvertFromString(h);
+            Application.Current.Resources["MainBgBrush"] = new LinearGradientBrush(C(t.Item4), C(t.Item5), 65);
+        }
+        MarkBg();
     }
     void ApplySavedTheme()
     {
+        var gd = QueryLocal("SELECT v FROM meta WHERE k='graddir'");
+        if (gd.Count > 0 && GradDirs.ContainsKey((string)gd[0]["v"]!)) _gradDir = (string)gd[0]["v"]!;
+        var gf = QueryLocal("SELECT v FROM meta WHERE k='gradform'");
+        if (gf.Count > 0 && GradForms.ContainsKey((string)gf[0]["v"]!)) _gradForm = (string)gf[0]["v"]!;
+        var na = QueryLocal("SELECT v FROM meta WHERE k='navalpha'");
+        if (na.Count > 0 && double.TryParse((string)na[0]["v"]!, out var nav)) { _navAlpha = Math.Clamp(nav, 0, 100); NavAlphaSlider.Value = _navAlpha; NavAlphaVal.Text = $"{(int)_navAlpha}%"; }
+        // 自定义背景色恢复（先读再应用主题，启动不覆盖已保存的自定义背景）
+        var bm = QueryLocal("SELECT v FROM meta WHERE k='bgmode'");
+        if (bm.Count > 0 && (string)bm[0]["v"]! is "solid" or "gradient") _bgMode = (string)bm[0]["v"]!;
+        var bs = QueryLocal("SELECT v FROM meta WHERE k='bgstart'");
+        if (bs.Count > 0 && TryParseHex((string)bs[0]["v"]!, out var bsh)) _bgStart = bsh;
+        var be = QueryLocal("SELECT v FROM meta WHERE k='bgend'");
+        if (be.Count > 0 && TryParseHex((string)be[0]["v"]!, out var beh)) _bgEnd = beh;
         var m = QueryLocal("SELECT v FROM meta WHERE k='theme'");
-        if (m.Count > 0) ApplyTheme((string)m[0]["v"]!);
+        if (m.Count > 0 && Themes.ContainsKey((string)m[0]["v"]!)) ApplyTheme((string)m[0]["v"]!, resetBg: false);
+        else { MarkTheme("green"); ApplyGradient(); if (_bgMode != "theme") ApplyCustomBg(); else MarkBg(); }
         var a = QueryLocal("SELECT v FROM meta WHERE k='alpha'");
         if (a.Count > 0 && double.TryParse((string)a[0]["v"]!, out var av)) { AlphaSlider.Value = av; SetAlpha(av); }
+        var nd = QueryLocal("SELECT v FROM meta WHERE k='navdivider'");
+        ApplyNavDivider(nd.Count == 0 || (string)nd[0]["v"]! != "0");
+        var mi = QueryLocal("SELECT v FROM meta WHERE k='minimalicon'");
+        ApplyMinimalIcon(mi.Count > 0 && (string)mi[0]["v"]! == "1");
     }
     void OnTheme(object sender, RoutedEventArgs e) { if (sender is Button b) ApplyTheme((string)b.Tag); }
+    // 导航分割线开关（Han 2026-12-22：设置里可关闭；偏好与主题同存本地 meta 表，默认显示）
+    bool _applyingNavDivider;
+    void ApplyNavDivider(bool show)
+    {
+        _applyingNavDivider = true;
+        NavDividerCheck.IsChecked = show;
+        _applyingNavDivider = false;
+        foreach (var child in NavPanel.Children)
+            if (child is Border) ((Border)child).Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+    void OnNavDividerToggle(object sender, RoutedEventArgs e)
+    {
+        if (_applyingNavDivider) return;
+        bool show = NavDividerCheck.IsChecked == true;
+        ApplyNavDivider(show);
+        ExecLocal("INSERT INTO meta(k,v) VALUES('navdivider',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", show ? "1" : "0"));
+    }
     void SetAlpha(double v)
     {
         byte alpha = (byte)Math.Round(255 * Math.Clamp(v, 30, 100) / 100);
@@ -900,6 +1225,16 @@ public partial class MainWindow : Window
     }
     void OnAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetAlpha(e.NewValue); }
     void OnAlphaReset(object sender, RoutedEventArgs e) { AlphaSlider.Value = 100; SetAlpha(100); }
+    // 导航栏背景透明度（Han 2026-12-22）：0–100%，只透渐变背景画刷，文字图标清晰；本机保存重启恢复
+    void SetNavAlpha(double v)
+    {
+        _navAlpha = Math.Clamp(v, 0, 100);
+        NavAlphaVal.Text = $"{(int)_navAlpha}%";
+        ApplyGradient(); // 按当前主题/方向/形式重建 NavBrush 并带上透明度
+        ExecLocal("INSERT INTO meta(k,v) VALUES('navalpha',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", ((int)_navAlpha).ToString()));
+    }
+    void OnNavAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetNavAlpha(e.NewValue); }
+    void OnNavAlphaReset(object sender, RoutedEventArgs e) { NavAlphaSlider.Value = 100; SetNavAlpha(100); }
     // ---------- 缓存数据备份（Han 2026-12-22：登录弹窗提示，可跳过；参照 HTML 版缓存文件设置） ----------
     // 配置存 %AppData%\XiazhangPro\cache-backup.ini（dir=备份文件夹 / prompt=1提示0不再提示 / last=最近备份时间）
     static string CacheBackupCfgPath => System.IO.Path.Combine(
@@ -1096,6 +1431,13 @@ public partial class MainWindow : Window
         if (BtnReopenMonth != null) BtnReopenMonth.IsEnabled = _isAdmin || Can("close", "delete");
         if (BtnBsExcel != null) BtnBsExcel.IsEnabled = Can("export", "view") || Can("reports", "view");
         if (BtnPlExcel != null) BtnPlExcel.IsEnabled = Can("export", "view") || Can("reports", "view");
+        if (BtnSaveAsset != null) BtnSaveAsset.IsEnabled = Can("assets", "add") || Can("assets", "edit");
+        if (BtnDepreciate != null) BtnDepreciate.IsEnabled = Can("assets", "edit") || Can("assets", "add");
+        if (BtnDisposeAsset != null) BtnDisposeAsset.IsEnabled = Can("assets", "edit");
+        if (BtnImportStatement != null) BtnImportStatement.IsEnabled = Can("cashier", "add") || Can("cashier", "edit");
+        if (BtnAddStatement != null) BtnAddStatement.IsEnabled = Can("cashier", "add") || Can("cashier", "edit");
+        if (BtnReconcile != null) BtnReconcile.IsEnabled = Can("cashier", "edit");
+        if (BtnSaveAux != null) BtnSaveAux.IsEnabled = Can("aux", "add") || Can("aux", "edit");
     }
     // ----- 报表：资产负债表（会小企01）/ 利润表（会小企02） -----
     (List<string[]> rows, double assets, double liabEq) BuildBs(string book)
@@ -1595,5 +1937,1389 @@ public partial class MainWindow : Window
             MessageBox.Show("已下载：" + dlg.FileName);
         }
         catch (Exception ex) { MessageBox.Show("下载失败：" + ex.Message); }
+    }
+
+    // ===== WiFi 连接（设置页，netsh wlan 真连接）=====
+    readonly List<(string ssid, int signal, string auth)> _wifiNets = new();
+    string _wifiCurrentSsid = "";
+    bool _wifiBusy;
+
+    // 异步跑 netsh（chcp 65001 让中文 Windows 输出 UTF-8，避免乱码），不卡界面
+    static async Task<(int code, string output)> RunNetshAsync(string args, int timeoutSec = 30)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c chcp 65001>nul & netsh " + args)
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false, CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+        };
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var outTask = p.StandardOutput.ReadToEndAsync();
+        var errTask = p.StandardError.ReadToEndAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+        try { await p.WaitForExitAsync(cts.Token); }
+        catch (OperationCanceledException) { try { p.Kill(true); } catch { } return (-1, "命令超时"); }
+        string output = (await outTask) + (await errTask);
+        return (p.ExitCode, output.Trim());
+    }
+    static string WifiNoAdapterReason(string output)
+    {
+        if (output.Contains("没有无线接口") || output.Contains("no wireless interface", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("There is no wireless", StringComparison.OrdinalIgnoreCase))
+            return "本机无无线网卡（台式机常见），无法使用 WiFi，请用网线连接。";
+        if (output.Contains("服务没有运行") || output.Contains("service is not running", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("WLAN AutoConfig"))
+            return "Windows 无线服务（WLAN AutoConfig）未运行，请在「服务」里启动它，或检查 WiFi 开关是否打开。";
+        return "";
+    }
+    static string NetshVal(string line) { int i = line.IndexOf(':'); return i >= 0 ? line[(i + 1)..].Trim() : ""; }
+
+    async Task RefreshWifiStatusAsync()
+    {
+        if (_wifiBusy) return;
+        try
+        {
+            var (_, output) = await RunNetshAsync("wlan show interfaces");
+            string noAdapter = WifiNoAdapterReason(output);
+            if (noAdapter != "") { WifiStatus.Text = "当前连接：" + noAdapter; _wifiCurrentSsid = ""; WifiDisconnectBtn.IsEnabled = false; return; }
+            string ssid = "", signal = "", state = "";
+            foreach (var raw in output.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("SSID") && !line.StartsWith("BSSID")) ssid = NetshVal(line);
+                else if (line.StartsWith("信号") || line.StartsWith("Signal")) signal = NetshVal(line);
+                else if (line.StartsWith("状态") || line.StartsWith("State")) state = NetshVal(line);
+            }
+            bool connected = state.Contains("已连接") || state.Equals("connected", StringComparison.OrdinalIgnoreCase);
+            _wifiCurrentSsid = connected ? ssid : "";
+            WifiStatus.Text = connected
+                ? $"当前连接：{ssid}（信号 {signal}）"
+                : "当前连接：未连接 WiFi（点「扫描附近 WiFi」选网络连接）";
+            WifiDisconnectBtn.IsEnabled = connected;
+        }
+        catch (Exception ex) { WifiStatus.Text = "当前连接：读取失败：" + ex.Message; }
+    }
+    async void OnWifiRefresh(object sender, RoutedEventArgs e) => await RefreshWifiStatusAsync();
+
+    async void OnWifiScan(object sender, RoutedEventArgs e)
+    {
+        if (_wifiBusy) return;
+        _wifiBusy = true; WifiScanBtn.IsEnabled = false; WifiMsg.Text = "正在扫描附近 WiFi…";
+        try
+        {
+            var (_, output) = await RunNetshAsync("wlan show networks mode=bssid", 40);
+            string noAdapter = WifiNoAdapterReason(output);
+            if (noAdapter != "") { WifiMsg.Text = noAdapter; WifiStatus.Text = "当前连接：" + noAdapter; return; }
+            var found = new Dictionary<string, (int signal, string auth)>();
+            string curSsid = "", curAuth = "";
+            foreach (var raw in output.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (System.Text.RegularExpressions.Regex.IsMatch(line, @"^SSID\s+\d+\s*:"))
+                { curSsid = NetshVal(line); curAuth = ""; }
+                else if (line.StartsWith("身份验证") || line.StartsWith("Authentication")) curAuth = NetshVal(line);
+                else if ((line.StartsWith("信号") || line.StartsWith("Signal")) && curSsid != "")
+                {
+                    int sig = int.TryParse(NetshVal(line).TrimEnd('%'), out var v) ? v : 0;
+                    if (!found.TryGetValue(curSsid, out var old) || sig > old.signal) found[curSsid] = (sig, curAuth);
+                }
+            }
+            _wifiNets.Clear();
+            foreach (var kv in found.OrderByDescending(k => k.Value.signal)) _wifiNets.Add((kv.Key, kv.Value.signal, kv.Value.auth));
+            WifiList.Items.Clear();
+            foreach (var n in _wifiNets)
+                WifiList.Items.Add($"{n.ssid}    信号 {n.signal}%    {n.auth}" + (n.ssid == _wifiCurrentSsid ? "    （已连接）" : ""));
+            WifiMsg.Text = _wifiNets.Count > 0
+                ? $"扫到 {_wifiNets.Count} 个网络，选中一个、输入密码点「连接」。"
+                : "没扫到 WiFi 网络：请确认 WiFi 已打开、路由器在附近，再重新扫描。";
+        }
+        catch (Exception ex) { WifiMsg.Text = "扫描失败：" + ex.Message; }
+        finally { _wifiBusy = false; WifiScanBtn.IsEnabled = true; }
+    }
+    void OnWifiSelect(object sender, SelectionChangedEventArgs e)
+    {
+        int i = WifiList.SelectedIndex;
+        if (i < 0 || i >= _wifiNets.Count) { WifiSelLabel.Text = "未选中网络"; return; }
+        var n = _wifiNets[i];
+        bool open = n.auth.Contains("开放") || n.auth.Contains("Open", StringComparison.OrdinalIgnoreCase);
+        WifiSelLabel.Text = "选中：" + n.ssid + (open ? "（开放网络，无需密码）" : "");
+        if (!open) WifiPassBox.Focus();
+    }
+    static string XmlEsc(string v) => v.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+    static string WifiProfileXml(string ssid, string auth, string password)
+    {
+        bool open = auth.Contains("开放") || auth.Contains("Open", StringComparison.OrdinalIgnoreCase);
+        string hex = Convert.ToHexString(Encoding.UTF8.GetBytes(ssid));
+        string sec = open
+            ? "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>"
+            : $"<authEncryption><authentication>{(auth.Contains("WPA3") ? "WPA3SAE" : "WPA2PSK")}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>"
+              + $"<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{XmlEsc(password)}</keyMaterial></sharedKey>";
+        return "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+            + $"<name>{XmlEsc(ssid)}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{XmlEsc(ssid)}</name></SSID></SSIDConfig>"
+            + "<connectionType>ESS</connectionType><connectionMode>manual</connectionMode>"
+            + $"<MSM><security>{sec}</security></MSM></WLANProfile>";
+    }
+    async void OnWifiConnect(object sender, RoutedEventArgs e)
+    {
+        if (_wifiBusy) return;
+        int i = WifiList.SelectedIndex;
+        if (i < 0 || i >= _wifiNets.Count) { WifiMsg.Text = "请先扫描并选中一个 WiFi 网络。"; return; }
+        var n = _wifiNets[i];
+        string password = WifiPassBox.Password;
+        bool open = n.auth.Contains("开放") || n.auth.Contains("Open", StringComparison.OrdinalIgnoreCase);
+        if (!open && password.Length == 0 && n.ssid != _wifiCurrentSsid)
+        {
+            // 没填密码：先试已有保存配置（如以前连过），不行再提示填密码
+        }
+        _wifiBusy = true; WifiConnectBtn.IsEnabled = false;
+        WifiMsg.Text = $"正在连接 {n.ssid}…";
+        try
+        {
+            string safeName = n.ssid.Replace("\"", "'");
+            bool needProfile = open || password.Length > 0;
+            if (needProfile)
+            {
+                string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "xiazhang-wifi-" + Guid.NewGuid().ToString("N") + ".xml");
+                try
+                {
+                    await System.IO.File.WriteAllTextAsync(tmp, WifiProfileXml(n.ssid, n.auth, password), Encoding.UTF8);
+                    var (addCode, addOut) = await RunNetshAsync($"wlan add profile filename=\"{tmp}\" user=all");
+                    if (addCode != 0 && !addOut.Contains("已添加") && !addOut.Contains("added", StringComparison.OrdinalIgnoreCase))
+                    { WifiMsg.Text = "添加 WiFi 配置失败：" + addOut; return; }
+                }
+                finally { try { System.IO.File.Delete(tmp); } catch { } } // 临时文件含密码，用完即删
+            }
+            var (code, output) = await RunNetshAsync($"wlan connect name=\"{safeName}\" ssid=\"{safeName}\"");
+            if (code != 0 && output.Contains("没有") && password.Length == 0 && !open)
+            { WifiMsg.Text = "这个网络没有保存的配置，请在密码框输入 WiFi 密码再点「连接」。"; return; }
+            // 轮询确认真的连上（netsh 返回成功不等于已连上，密码错会在这里暴露）
+            for (int t = 0; t < 10; t++)
+            {
+                await Task.Delay(1500);
+                var (_, ifOut) = await RunNetshAsync("wlan show interfaces");
+                string ssid = "", state = "";
+                foreach (var raw in ifOut.Split('\n'))
+                {
+                    string line = raw.Trim();
+                    if (line.StartsWith("SSID") && !line.StartsWith("BSSID")) ssid = NetshVal(line);
+                    else if (line.StartsWith("状态") || line.StartsWith("State")) state = NetshVal(line);
+                }
+                if (ssid == n.ssid && (state.Contains("已连接") || state.Equals("connected", StringComparison.OrdinalIgnoreCase)))
+                {
+                    WifiPassBox.Password = "";
+                    await RefreshWifiStatusAsync();
+                    WifiMsg.Text = $"已连接 {n.ssid}。正在测服务器连通…";
+                    WifiMsg.Text += " " + await TestServerConnAsync();
+                    StartLan(); _ = LanBroadcastAsync(); RefreshLanUi();
+                    return;
+                }
+            }
+            WifiMsg.Text = $"连接 {n.ssid} 未成功：多半是密码不对，或信号太弱。请核对密码后重试。";
+            await RefreshWifiStatusAsync();
+        }
+        catch (Exception ex) { WifiMsg.Text = "连接失败：" + ex.Message; }
+        finally { _wifiBusy = false; WifiConnectBtn.IsEnabled = true; }
+    }
+    async void OnWifiDisconnect(object sender, RoutedEventArgs e)
+    {
+        if (_wifiBusy) return;
+        _wifiBusy = true;
+        try
+        {
+            var (code, output) = await RunNetshAsync("wlan disconnect");
+            WifiMsg.Text = code == 0 ? "已断开 WiFi 连接。" : "断开失败：" + output;
+            await RefreshWifiStatusAsync();
+        }
+        catch (Exception ex) { WifiMsg.Text = "断开失败：" + ex.Message; }
+        finally { _wifiBusy = false; }
+    }
+    async Task<string> TestServerConnAsync()
+    {
+        try
+        {
+            var uri = new Uri(_server);
+            int port = uri.Port > 0 ? uri.Port : 8866;
+            using var tcp = new System.Net.Sockets.TcpClient();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await tcp.ConnectAsync(uri.Host, port, cts.Token);
+            return $"服务器 {uri.Host}:{port} 连通 ✓，可以登录做账。";
+        }
+        catch { return $"服务器 {_server} 连不通：请确认连的是公司 WiFi、服务器电脑已开机且服务器程序在运行。"; }
+    }
+    async void OnWifiTestServer(object sender, RoutedEventArgs e)
+    {
+        WifiMsg.Text = "正在测服务器连通…";
+        WifiMsg.Text = await TestServerConnAsync();
+    }
+
+    // ===== 局域网直连（同一 WiFi：UDP 广播发现 + TCP 直连聊天/文件）=====
+    const int LanUdpPort = 29866, LanTcpPort = 29867;
+    System.Net.Sockets.UdpClient? _lanUdp;
+    System.Net.Sockets.TcpListener? _lanListener;
+    CancellationTokenSource? _lanCts;
+    readonly Dictionary<string, (string account, string name, int port, DateTime seen)> _lanPeers = new();
+    List<string> _lanPeerIps = new();
+    string MyName()
+    {
+        try { var me = QueryLocal("SELECT name FROM cache_users WHERE lower(username)=lower($u)", ("$u", _user));
+              if (me.Count > 0 && (string?)me[0]["name"] is { Length: > 0 } n) return n; } catch { }
+        return _user;
+    }
+    void StartLan()
+    {
+        if (_lanCts != null || string.IsNullOrEmpty(_user)) return;
+        try
+        {
+            _lanCts = new CancellationTokenSource();
+            _lanUdp = new System.Net.Sockets.UdpClient();
+            _lanUdp.Client.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true);
+            _lanUdp.Client.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Any, LanUdpPort));
+            _lanUdp.EnableBroadcast = true;
+            _lanListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, LanTcpPort);
+            _lanListener.Start();
+            _ = LanBroadcastLoopAsync(_lanCts.Token);
+            _ = LanReceiveLoopAsync(_lanCts.Token);
+            _ = LanAcceptLoopAsync(_lanCts.Token);
+            _ = LanExpiryLoopAsync(_lanCts.Token);
+        }
+        catch (Exception ex)
+        {
+            _lanCts = null;
+            Dispatcher.BeginInvoke(new Action(() => LanStatus.Text =
+                "局域网直连启动失败：" + ex.Message + "（端口被占用或防火墙拦截时，Windows 防火墙弹窗请点「允许访问」）"));
+        }
+    }
+    void StopLan()
+    {
+        try { _lanCts?.Cancel(); } catch { }
+        try { _lanUdp?.Close(); } catch { }
+        try { _lanListener?.Stop(); } catch { }
+        _lanCts = null; _lanUdp = null; _lanListener = null;
+        lock (_lanPeers) _lanPeers.Clear();
+    }
+    async Task LanBroadcastAsync()
+    {
+        if (_lanUdp == null) return;
+        string payload = $"XHCWLAN1|{_user}|{MyName().Replace("|", " ")}|{LanTcpPort}";
+        byte[] data = Encoding.UTF8.GetBytes(payload);
+        try { await _lanUdp.SendAsync(data, data.Length, new System.Net.IPEndPoint(System.Net.IPAddress.Broadcast, LanUdpPort)); } catch { }
+    }
+    async Task LanBroadcastLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            await LanBroadcastAsync();
+            try { await Task.Delay(3000, ct); } catch { break; }
+        }
+    }
+    async Task LanReceiveLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _lanUdp != null)
+        {
+            try
+            {
+                var r = await _lanUdp.ReceiveAsync(ct);
+                string text = Encoding.UTF8.GetString(r.Buffer);
+                var parts = text.Split('|');
+                if (parts.Length != 4 || parts[0] != "XHCWLAN1") continue; // 只认本软件协议
+                string ip = r.RemoteEndPoint.Address.ToString();
+                if (parts[1] == _user && IsLocalIp(ip)) continue; // 忽略自己
+                int port = int.TryParse(parts[3], out var p) ? p : LanTcpPort;
+                lock (_lanPeers) _lanPeers[ip] = (parts[1], parts[2], port, DateTime.Now);
+                Dispatcher.BeginInvoke(new Action(RefreshLanUi));
+            }
+            catch (OperationCanceledException) { break; }
+            catch { if (ct.IsCancellationRequested) break; }
+        }
+    }
+    static bool IsLocalIp(string ip)
+    {
+        try { return System.Net.Dns.GetHostAddresses(System.Net.Dns.GetHostName()).Any(a => a.ToString() == ip); }
+        catch { return false; }
+    }
+    async Task LanExpiryLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(4000, ct); } catch { break; }
+            Dispatcher.BeginInvoke(new Action(RefreshLanUi));
+        }
+    }
+    void RefreshLanUi()
+    {
+        string selIp = LanPeerList.SelectedIndex >= 0 && LanPeerList.SelectedIndex < _lanPeerIps.Count
+            ? _lanPeerIps[LanPeerList.SelectedIndex] : "";
+        List<KeyValuePair<string, (string account, string name, int port, DateTime seen)>> peers;
+        lock (_lanPeers)
+        {
+            foreach (var k in _lanPeers.Where(kv => (DateTime.Now - kv.Value.seen).TotalSeconds > 12).Select(kv => kv.Key).ToList())
+                _lanPeers.Remove(k);
+            peers = _lanPeers.OrderBy(kv => kv.Value.name).ToList();
+        }
+        _lanPeerIps = peers.Select(kv => kv.Key).ToList();
+        LanPeerList.Items.Clear();
+        foreach (var kv in peers) LanPeerList.Items.Add($"{kv.Value.name}（{kv.Value.account}）  {kv.Key}  局域网在线");
+        int idx = _lanPeerIps.IndexOf(selIp);
+        if (idx >= 0) LanPeerList.SelectedIndex = idx;
+        LanStatus.Text = peers.Count > 0
+            ? $"局域网在线员工 {peers.Count} 人（同一 WiFi 直连，不经服务器）。选中员工即可发消息/直传文件。"
+            : (_wifiCurrentSsid != ""
+                ? $"已连 WiFi「{_wifiCurrentSsid}」，暂未发现局域网员工：请确认对方也连同一 WiFi 且已登录打开本软件。"
+                : "未发现局域网员工：请先点「去连 WiFi」连上公司 WiFi，对方也要连同一 WiFi 并登录本软件。");
+    }
+    void OnLanSelect(object sender, SelectionChangedEventArgs e)
+    {
+        int i = LanPeerList.SelectedIndex;
+        LanSelLabel.Text = i >= 0 && i < _lanPeerIps.Count ? "选中：" + LanPeerList.Items[i] : "未选中员工";
+    }
+    void OnGoWifiSettings(object sender, RoutedEventArgs e) => ShowPage("settings");
+    async void OnLanRefresh(object sender, RoutedEventArgs e)
+    {
+        StartLan();
+        await RefreshWifiStatusAsync();
+        await LanBroadcastAsync();
+        RefreshLanUi();
+        LanMsg.Text = "已重新广播发现，稍等几秒列表自动刷新。";
+    }
+    (string ip, int port, string label)? SelectedPeer()
+    {
+        int i = LanPeerList.SelectedIndex;
+        if (i < 0 || i >= _lanPeerIps.Count) { LanMsg.Text = "请先在局域网在线列表里选中一位员工。"; return null; }
+        string ip = _lanPeerIps[i];
+        lock (_lanPeers) { if (_lanPeers.TryGetValue(ip, out var p)) return (ip, p.port, $"{p.name}（{p.account}）"); }
+        LanMsg.Text = "该员工已离线，请刷新发现。"; return null;
+    }
+    static string B64(string v) => Convert.ToBase64String(Encoding.UTF8.GetBytes(v));
+    static string UnB64(string v) { try { return Encoding.UTF8.GetString(Convert.FromBase64String(v)); } catch { return ""; } }
+    async Task<System.Net.Sockets.TcpClient> LanConnectAsync(string ip, int port, int timeoutSec = 5)
+    {
+        var tcp = new System.Net.Sockets.TcpClient();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+        await tcp.ConnectAsync(ip, port, cts.Token);
+        return tcp;
+    }
+    async void OnLanSend(object sender, RoutedEventArgs e)
+    {
+        var peer = SelectedPeer(); if (peer == null) return;
+        string text = LanInput.Text.Trim(); if (text == "") return;
+        try
+        {
+            using var tcp = await LanConnectAsync(peer.Value.ip, peer.Value.port);
+            var stream = tcp.GetStream();
+            byte[] line = Encoding.UTF8.GetBytes($"XHCW1 MSG {_user} {B64(MyName())} {B64(text)}\n");
+            await stream.WriteAsync(line);
+            var buf = new byte[64];
+            int n = await stream.ReadAsync(buf);
+            if (Encoding.UTF8.GetString(buf, 0, n).StartsWith("OK"))
+            {
+                ChatList.Items.Add($"[局域网直连→{peer.Value.label}] {MyName()}（{_user}）：{text}");
+                ChatList.ScrollIntoView(ChatList.Items[^1]);
+                LanInput.Text = "";
+                LanMsg.Text = "直连消息已送达 " + peer.Value.label;
+            }
+            else LanMsg.Text = "对方未确认收到，请重试。";
+        }
+        catch (Exception ex) { LanMsg.Text = "直连发送失败：" + ex.Message + "（确认对方在线、同一 WiFi、防火墙已允许）"; }
+    }
+    async void OnLanSendFile(object sender, RoutedEventArgs e)
+    {
+        var peer = SelectedPeer(); if (peer == null) return;
+        var dlg = new OpenFileDialog { Title = "选择要直传的文件" };
+        if (dlg.ShowDialog() != true) return;
+        var fi = new System.IO.FileInfo(dlg.FileName);
+        LanProgress.Visibility = Visibility.Visible; LanProgress.Value = 0;
+        try
+        {
+            using var tcp = await LanConnectAsync(peer.Value.ip, peer.Value.port);
+            var stream = tcp.GetStream();
+            byte[] head = Encoding.UTF8.GetBytes($"XHCW1 FILE {_user} {B64(MyName())} {B64(fi.Name)} {fi.Length}\n");
+            await stream.WriteAsync(head);
+            LanMsg.Text = $"等待 {peer.Value.label} 确认接收 {fi.Name}…";
+            string reply = await ReadLineAsync(stream, 120);
+            if (reply != "READY") { LanMsg.Text = "对方拒绝接收或超时未确认。"; return; }
+            await using var fs = System.IO.File.OpenRead(fi.FullName);
+            var buf = new byte[65536]; long sent = 0; int n;
+            while ((n = await fs.ReadAsync(buf)) > 0)
+            {
+                await stream.WriteAsync(buf.AsMemory(0, n));
+                sent += n;
+                LanProgress.Value = fi.Length > 0 ? sent * 100.0 / fi.Length : 100;
+                LanMsg.Text = $"直传 {fi.Name}：{sent / 1024} / {fi.Length / 1024} KB";
+            }
+            string done = await ReadLineAsync(stream, 60);
+            LanMsg.Text = done == "DONE" ? $"文件 {fi.Name} 已直传给 {peer.Value.label} ✓" : "文件已发送，对方未确认完成。";
+            ChatList.Items.Add($"[局域网直连文件→{peer.Value.label}] {fi.Name}（{fi.Length / 1024} KB）");
+        }
+        catch (Exception ex) { LanMsg.Text = "直传失败：" + ex.Message; }
+        finally { LanProgress.Visibility = Visibility.Collapsed; }
+    }
+    static async Task<string> ReadLineAsync(System.Net.Sockets.NetworkStream stream, int timeoutSec)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+        var bytes = new List<byte>();
+        var one = new byte[1];
+        while (bytes.Count < 8192)
+        {
+            int n = await stream.ReadAsync(one.AsMemory(0, 1), cts.Token);
+            if (n == 0) break;
+            if (one[0] == (byte)'\n') break;
+            bytes.Add(one[0]);
+        }
+        return Encoding.UTF8.GetString(bytes.ToArray()).Trim();
+    }
+    async Task LanAcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _lanListener != null)
+        {
+            try
+            {
+                var client = await _lanListener.AcceptTcpClientAsync(ct);
+                _ = LanHandleClientAsync(client);
+            }
+            catch (OperationCanceledException) { break; }
+            catch { if (ct.IsCancellationRequested) break; }
+        }
+    }
+    async Task LanHandleClientAsync(System.Net.Sockets.TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                string head = await ReadLineAsync(stream, 15);
+                var parts = head.Split(' ');
+                if (parts.Length < 5 || parts[0] != "XHCW1") return; // 只接受本软件协议
+                string fromAccount = parts[2], fromName = UnB64(parts[3]);
+                if (parts[1] == "MSG")
+                {
+                    string text = UnB64(parts[4]);
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes("OK\n"));
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        ChatList.Items.Add($"[局域网直连] {fromName}（{fromAccount}）：{text}");
+                        ChatList.ScrollIntoView(ChatList.Items[^1]);
+                        LanMsg.Text = $"收到 {fromName} 的局域网直连消息。";
+                    }));
+                }
+                else if (parts[1] == "FILE" && parts.Length >= 6)
+                {
+                    string fileName = System.IO.Path.GetFileName(UnB64(parts[4])); // 防路径穿越，只取文件名
+                    long size = long.TryParse(parts[5], out var sz) ? sz : -1;
+                    if (fileName == "" || size < 0 || size > 2L * 1024 * 1024 * 1024)
+                    { await stream.WriteAsync(Encoding.UTF8.GetBytes("NO\n")); return; }
+                    string? savePath = null;
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        var ask = MessageBox.Show(
+                            $"{fromName}（{fromAccount}）通过局域网直传文件：\n{fileName}（{size / 1024} KB）\n\n接收并保存吗？（不会自动打开）",
+                            "局域网文件传送", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (ask != MessageBoxResult.Yes) return;
+                        string downloads = System.IO.Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                        var dlg = new SaveFileDialog
+                        {
+                            FileName = fileName,
+                            InitialDirectory = System.IO.Directory.Exists(downloads) ? downloads : "",
+                            Filter = "所有文件 (*.*)|*.*"
+                        };
+                        if (dlg.ShowDialog() == true) savePath = dlg.FileName;
+                    });
+                    if (savePath == null) { await stream.WriteAsync(Encoding.UTF8.GetBytes("NO\n")); return; }
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes("READY\n"));
+                    long got = 0;
+                    await using (var fs = System.IO.File.Create(savePath))
+                    {
+                        var buf = new byte[65536];
+                        while (got < size)
+                        {
+                            int n = await stream.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, size - got)));
+                            if (n == 0) break;
+                            await fs.WriteAsync(buf.AsMemory(0, n));
+                            got += n;
+                            double pct = size > 0 ? got * 100.0 / size : 100;
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                LanProgress.Visibility = Visibility.Visible; LanProgress.Value = pct;
+                                LanMsg.Text = $"接收 {fileName}：{got / 1024} / {size / 1024} KB";
+                            }));
+                        }
+                    }
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(got == size ? "DONE\n" : "ERR\n"));
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        LanProgress.Visibility = Visibility.Collapsed;
+                        LanMsg.Text = got == size ? $"已接收文件保存到：{savePath}" : "接收不完整，文件可能损坏。";
+                        ChatList.Items.Add($"[局域网直连文件] {fromName}（{fromAccount}）传来 {fileName}，已保存：{savePath}");
+                    }));
+                }
+            }
+            catch { /* 对方断开等，静默 */ }
+        }
+    }
+
+    // ===== 快捷键（参考用友财务软件习惯，v0.3.5）=====
+    // 原则：只映射已有真功能；无对应功能的页面不设假键。单键字母不设，打字不误触发；
+    // F 功能键与 Ctrl/Alt 组合在输入框聚焦时同样生效（与用友一致）。
+    void OnShortcutKey(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        var key = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
+        var mod = System.Windows.Input.Keyboard.Modifiers;
+        bool ctrl = (mod & System.Windows.Input.ModifierKeys.Control) != 0;
+        bool alt = (mod & System.Windows.Input.ModifierKeys.Alt) != 0;
+        var none = new RoutedEventArgs();
+        if (_shortcutDialogOpen) return;
+        // 自定义快捷键优先（可覆盖内置键，设置时已冲突提示）
+        if (TryCustomShortcut(key, mod)) { e.Handled = true; return; }
+
+        // 登录页：Enter 登录
+        if (LoginPanel.Visibility == Visibility.Visible)
+        {
+            if (key == System.Windows.Input.Key.Enter && !ctrl && !alt) { OnLogin(this, none); e.Handled = true; }
+            return;
+        }
+
+        // Alt+1~9/0 快速切换导航页
+        if (alt && !ctrl)
+        {
+            string[] navPages = { "home", "bookset", "voucher", "ledger", "report", "invoice", "subject", "close", "users", "chat" };
+            int idx = key switch
+            {
+                System.Windows.Input.Key.D1 or System.Windows.Input.Key.NumPad1 => 0,
+                System.Windows.Input.Key.D2 or System.Windows.Input.Key.NumPad2 => 1,
+                System.Windows.Input.Key.D3 or System.Windows.Input.Key.NumPad3 => 2,
+                System.Windows.Input.Key.D4 or System.Windows.Input.Key.NumPad4 => 3,
+                System.Windows.Input.Key.D5 or System.Windows.Input.Key.NumPad5 => 4,
+                System.Windows.Input.Key.D6 or System.Windows.Input.Key.NumPad6 => 5,
+                System.Windows.Input.Key.D7 or System.Windows.Input.Key.NumPad7 => 6,
+                System.Windows.Input.Key.D8 or System.Windows.Input.Key.NumPad8 => 7,
+                System.Windows.Input.Key.D9 or System.Windows.Input.Key.NumPad9 => 8,
+                System.Windows.Input.Key.D0 or System.Windows.Input.Key.NumPad0 => 9,
+                _ => -1
+            };
+            if (idx >= 0) { ShowPage(navPages[idx]); e.Handled = true; }
+            return;
+        }
+
+        // Ctrl+Enter 保存凭证（凭证页）；Enter：聊天发送 / 凭证录入下一字段
+        if (key == System.Windows.Input.Key.Enter)
+        {
+            if (ctrl && _curPage == "voucher") { OnNewVoucher(this, none); e.Handled = true; return; }
+            if (!ctrl && !alt && System.Windows.Input.Keyboard.FocusedElement == ChatInput)
+            { OnChatSend(this, none); e.Handled = true; return; }
+            if (!ctrl && !alt && _curPage == "voucher" && System.Windows.Input.Keyboard.FocusedElement is TextBox)
+            {
+                (System.Windows.Input.Keyboard.FocusedElement as UIElement)?.MoveFocus(
+                    new System.Windows.Input.TraversalRequest(System.Windows.Input.FocusNavigationDirection.Next));
+                e.Handled = true; return;
+            }
+            return;
+        }
+
+        if (ctrl && !alt)
+        {
+            switch (key)
+            {
+                case System.Windows.Input.Key.S: if (ShortcutSave()) e.Handled = true; return;
+                case System.Windows.Input.Key.N: if (ShortcutNew()) e.Handled = true; return;
+                case System.Windows.Input.Key.F: FocusPageSearch(); e.Handled = true; return;
+                case System.Windows.Input.Key.P: if (ShortcutPrint()) e.Handled = true; return;
+                case System.Windows.Input.Key.E: if (ShortcutExport()) e.Handled = true; return;
+                case System.Windows.Input.Key.D: if (ShortcutDelete()) e.Handled = true; return;
+                default: return;
+            }
+        }
+        if (alt) return;
+
+        switch (key)
+        {
+            case System.Windows.Input.Key.F1: ShowPage("help"); e.Handled = true; break;
+            case System.Windows.Input.Key.F2: // 新增凭证
+                ShowPage("voucher"); VSummaryBox.Focus(); VSummaryBox.SelectAll(); e.Handled = true; break;
+            case System.Windows.Input.Key.F3: if (ShortcutSave()) e.Handled = true; break;
+            case System.Windows.Input.Key.F4: // 审核选中凭证
+                if (_curPage != "voucher") ShowPage("voucher");
+                OnAuditVoucher(this, none); e.Handled = true; break;
+            case System.Windows.Input.Key.F5: // 同步 + 当前页刷新
+                OnSync(this, none);
+                if (_curPage == "ledger") OnRefreshBalance(this, none);
+                else if (_curPage == "logs") OnRefreshLogs(this, none);
+                else if (_curPage == "chat") OnChatRefresh(this, none);
+                else if (_curPage == "report") RefreshReports(CurBook());
+                else if (_curPage == "bookset") RefreshGrids();
+                e.Handled = true; break;
+            case System.Windows.Input.Key.F6: FocusPageSearch(); e.Handled = true; break;
+            case System.Windows.Input.Key.F7: if (ShortcutPrint()) e.Handled = true; break;
+            case System.Windows.Input.Key.F8: if (ShortcutExport()) e.Handled = true; break;
+            case System.Windows.Input.Key.Escape:
+                if (_curPage == "bookset" && _editBookId != "") OnCancelEditBook(this, none);
+                else if (_curPage != "home") ShowPage("home");
+                else return;
+                e.Handled = true; break;
+        }
+    }
+
+    // ---------- v0.3.6 三大板块：固定资产 / 出纳管理 / 辅助核算 ----------
+    static string ComboText(ComboBox cb) => (cb.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? cb.Text.Trim();
+    static double Num(string s) => double.TryParse(s.Trim().TrimEnd('%'), out var v) ? v : 0;
+    async Task<JsonElement?> ApiPost(string path, object body)
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("此操作需联网登录服务器（服务器权威计算）"); return null; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + path) { Content = JsonContent.Create(body) };
+            req.Headers.Add("X-Token", _token);
+            var doc = JsonDocument.Parse(await (await _http.SendAsync(req)).Content.ReadAsStringAsync()).RootElement;
+            if (!doc.GetProperty("ok").GetBoolean()) { MessageBox.Show(doc.TryGetProperty("err", out var e) ? e.GetString() : "操作失败"); return null; }
+            return doc;
+        }
+        catch (Exception ex) { MessageBox.Show("操作失败：" + ex.Message); return null; }
+    }
+    // 固定资产
+    void RefreshAssets(string cur)
+    {
+        if (AssetsGrid == null) return;
+        if (AssetStartBox.Text.Trim() == "") AssetStartBox.Text = _curMonth;
+        var rows = QueryLocal("SELECT * FROM cache_assets WHERE deleted=0 AND book_id=$b ORDER BY code", ("$b", cur));
+        _assetIds = rows.Select(d => (string)d["id"]!).ToList();
+        AssetsGrid.ItemsSource = rows.Select(d =>
+        {
+            double orig = Convert.ToDouble(d["original"] ?? 0), rate = Convert.ToDouble(d["residual_rate"] ?? 0), yrs = Convert.ToDouble(d["years"] ?? 0), acc = Convert.ToDouble(d["accum_dep"] ?? 0);
+            double mon = yrs > 0 ? Math.Round(orig * (1 - rate) / (yrs * 12), 2) : 0;
+            return new { 编号 = d["code"], 名称 = d["name"], 类别 = d["category"], 原值 = Money(orig), 残值率 = (rate * 100).ToString("0.##") + "%", 年限 = yrs, 月折旧 = Money(mon), 累计折旧 = Money(acc), 净值 = Money(orig - acc), 启用 = d["start_ym"], 部门 = d["dept"], 状态 = d["status"] };
+        }).ToList();
+        AssetDeprGrid.ItemsSource = QueryLocal("SELECT a.code, a.name, d.ym, d.amount FROM cache_asset_depr d LEFT JOIN cache_assets a ON a.id=d.asset_id WHERE d.deleted=0 AND d.book_id=$b AND d.ym=$m ORDER BY a.code", ("$b", cur), ("$m", _curMonth))
+            .Select(d => new { 编号 = d["code"], 名称 = d["name"], 月份 = d["ym"], 本月折旧 = Money(d["amount"]) }).ToList();
+    }
+    void OnSaveAsset(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        string code = AssetCodeBox.Text.Trim(), name = AssetNameBox.Text.Trim();
+        double orig = Num(AssetOriginalBox.Text), rate = Num(AssetResidualBox.Text) / 100, yrs = Num(AssetYearsBox.Text);
+        string start = AssetStartBox.Text.Trim();
+        if (code == "" || name == "") { MessageBox.Show("请填资产编号和名称"); return; }
+        if (orig <= 0 || yrs <= 0 || rate < 0 || rate >= 1) { MessageBox.Show("原值/年限须大于0，残值率在0~99%之间"); return; }
+        if (start.Length != 7) { MessageBox.Show("启用年月格式 yyyy-MM"); return; }
+        var exist = QueryLocal("SELECT id, accum_dep FROM cache_assets WHERE book_id=$b AND code=$c AND deleted=0", ("$b", book), ("$c", code));
+        string id = exist.Count > 0 ? (string)exist[0]["id"]! : Guid.NewGuid().ToString("N");
+        double acc = exist.Count > 0 ? Convert.ToDouble(exist[0]["accum_dep"] ?? 0) : 0;
+        var f = new Dictionary<string, string> { ["id"] = id, ["book_id"] = book, ["code"] = code, ["name"] = name, ["category"] = ComboText(AssetCatBox), ["original"] = orig.ToString(), ["residual_rate"] = rate.ToString(), ["years"] = yrs.ToString(), ["method"] = ComboText(AssetMethodBox), ["start_ym"] = start, ["dept"] = AssetDeptBox.Text.Trim(), ["status"] = ComboText(AssetStatusBox), ["accum_dep"] = acc.ToString(), ["disposed_ym"] = "", ["disposal_income"] = "0" };
+        ExecLocal("INSERT INTO cache_assets(id,book_id,code,name,category,original,residual_rate,years,method,start_ym,dept,status,accum_dep,disposed_ym,disposal_income,version,deleted) VALUES($id,$b,$c,$n,$cat,$o,$r,$y,$m,$s,$dept,$st,$acc,'',0,1,0) ON CONFLICT(id) DO UPDATE SET code=$c,name=$n,category=$cat,original=$o,residual_rate=$r,years=$y,method=$m,start_ym=$s,dept=$dept,status=$st",
+            ("$id", id), ("$b", book), ("$c", code), ("$n", name), ("$cat", f["category"]), ("$o", orig), ("$r", rate), ("$y", yrs), ("$m", f["method"]), ("$s", start), ("$dept", f["dept"]), ("$st", f["status"]), ("$acc", acc));
+        QueueChange("fixed_assets", f);
+        AssetHint.Text = $"资产卡片已保存：{code} {name}，月折旧 {Money(Math.Round(orig * (1 - rate) / (yrs * 12), 2))} 元。";
+        RefreshGrids();
+    }
+    async void OnDepreciateAssets(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        await SyncAsync();
+        var doc = await ApiPost("/api/assets/depreciate", new Dictionary<string, string> { ["book_id"] = book, ["ym"] = _curMonth, ["audited"] = AssetAuditedCheck.IsChecked == true ? "1" : "0" });
+        if (doc == null) return;
+        await SyncAsync();
+        int cnt = doc.Value.GetProperty("count").GetInt32(); double total = doc.Value.GetProperty("total").GetDouble();
+        AssetHint.Text = cnt > 0 ? $"{_curMonth} 已计提折旧 {cnt} 项，合计 {Money(total)} 元，折旧凭证已生成（{(AssetAuditedCheck.IsChecked == true ? "已审核" : "草稿")}）。" : $"{_curMonth} 无可计提资产（本月已计提过、未启用或已提足）。";
+        RefreshGrids();
+    }
+    async void OnDisposeAsset(object sender, RoutedEventArgs e)
+    {
+        int sel = AssetsGrid.SelectedIndex;
+        if (sel < 0 || sel >= _assetIds.Count) { MessageBox.Show("请先在资产清单选中要处置的资产"); return; }
+        double income = Num(AssetIncomeBox.Text);
+        if (MessageBox.Show($"确认处置选中资产？处置收入 {Money(income)} 元，将生成清理凭证（借银行存款/累计折旧/营业外支出，贷固定资产/营业外收入）。", "资产处置", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        await SyncAsync();
+        var doc = await ApiPost("/api/assets/dispose", new Dictionary<string, string> { ["id"] = _assetIds[sel], ["ym"] = _curMonth, ["income"] = income.ToString(), ["audited"] = AssetAuditedCheck.IsChecked == true ? "1" : "0" });
+        if (doc == null) return;
+        await SyncAsync();
+        AssetHint.Text = $"资产已处置：净值 {Money(doc.Value.GetProperty("net").GetDouble())} 元，处置损益 {Money(doc.Value.GetProperty("gain").GetDouble())} 元，清理凭证已生成。";
+        RefreshGrids();
+    }
+    void OnExportAssets(object sender, RoutedEventArgs e)
+    {
+        var rows = QueryLocal("SELECT * FROM cache_assets WHERE deleted=0 AND book_id=$b ORDER BY code", ("$b", CurBook()));
+        ExportCsv("固定资产清单", new[] { "编号", "名称", "类别", "原值", "残值率", "年限", "月折旧", "累计折旧", "净值", "启用年月", "部门", "状态" },
+            rows.Select(d => { double o = Convert.ToDouble(d["original"] ?? 0), r = Convert.ToDouble(d["residual_rate"] ?? 0), y = Convert.ToDouble(d["years"] ?? 0), a = Convert.ToDouble(d["accum_dep"] ?? 0);
+                return new[] { $"{d["code"]}", $"{d["name"]}", $"{d["category"]}", Money(o), (r * 100).ToString("0.##") + "%", $"{y}", Money(y > 0 ? Math.Round(o * (1 - r) / (y * 12), 2) : 0), Money(a), Money(o - a), $"{d["start_ym"]}", $"{d["dept"]}", $"{d["status"]}" }; }));
+    }
+    void OnExportAssetDepr(object sender, RoutedEventArgs e)
+    {
+        var rows = QueryLocal("SELECT a.code, a.name, d.ym, d.amount FROM cache_asset_depr d LEFT JOIN cache_assets a ON a.id=d.asset_id WHERE d.deleted=0 AND d.book_id=$b ORDER BY d.ym, a.code", ("$b", CurBook()));
+        ExportCsv("折旧汇总表", new[] { "编号", "名称", "月份", "折旧额" }, rows.Select(d => new[] { $"{d["code"]}", $"{d["name"]}", $"{d["ym"]}", Money(d["amount"]) }));
+    }
+    void OnPrintAssets(object sender, RoutedEventArgs e) => PrintGrid(AssetsGrid, "固定资产清单");
+    // 出纳管理
+    string CashierSubj() => ComboText(CashierSubjBox).Split(' ')[0];
+    List<Dictionary<string, object?>> JournalRows(string cur, string subj) =>
+        QueryLocal("SELECT l.id AS line_id, v.vdate, v.vno, v.summary, l.debit, l.credit FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym=$m ORDER BY v.vdate, v.vno", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+    void RefreshCashier(string cur)
+    {
+        if (JournalGrid == null) return;
+        string subj = CashierSubj();
+        var subjRow = QueryLocal("SELECT direction, COALESCE(opening,0) AS opening FROM cache_subjects WHERE book_id=$b AND code=$s AND deleted=0", ("$b", cur), ("$s", subj));
+        double bal = subjRow.Count > 0 ? Convert.ToDouble(subjRow[0]["opening"] ?? 0) * ((string?)subjRow[0]["direction"] == "贷" ? -1 : 1) : 0;
+        var before = QueryLocal("SELECT COALESCE(SUM(l.debit-l.credit),0) AS s FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym<$m", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+        bal += Convert.ToDouble(before[0]["s"] ?? 0);
+        var jrows = new List<object> { new { 日期 = _curMonth + "-01", 字号 = "", 摘要 = "期初余额", 收入 = "", 支出 = "", 余额 = Money(bal) } };
+        foreach (var d in JournalRows(cur, subj))
+        {
+            double dr = Convert.ToDouble(d["debit"] ?? 0), cr = Convert.ToDouble(d["credit"] ?? 0); bal += dr - cr;
+            jrows.Add(new { 日期 = $"{d["vdate"]}", 字号 = $"{d["vno"]}", 摘要 = $"{d["summary"]}", 收入 = dr > 0 ? Money(dr) : "", 支出 = cr > 0 ? Money(cr) : "", 余额 = Money(bal) });
+        }
+        JournalGrid.ItemsSource = jrows;
+        StatementGrid.ItemsSource = QueryLocal("SELECT entry_date, summary, income, expense, balance, matched FROM cache_bank_stmt WHERE deleted=0 AND book_id=$b AND subject_code=$s AND substr(entry_date,1,7)=$m ORDER BY entry_date", ("$b", cur), ("$s", subj), ("$m", _curMonth))
+            .Select(d => new { 日期 = d["entry_date"], 摘要 = d["summary"], 收入 = Money(d["income"]), 支出 = Money(d["expense"]), 余额 = Money(d["balance"]), 对账 = Convert.ToInt64(d["matched"] ?? 0L) == 1 ? "已勾对✓" : "未达" }).ToList();
+    }
+    void OnRefreshCashier(object sender, RoutedEventArgs e) { RefreshCashier(CurBook()); CashierHint.Text = "日记账已刷新（按凭证分录自动生成）。"; }
+    void OnStatementTemplate(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog { FileName = "银行对账单导入模板.csv", Filter = "CSV 文件 (*.csv)|*.csv" };
+        if (dlg.ShowDialog() != true) return;
+        System.IO.File.WriteAllText(dlg.FileName, "日期,摘要,收入,支出,余额\r\n2026-01-05,收到货款,10000,0,10000\r\n2026-01-08,支付房租,0,3000,7000\r\n", new UTF8Encoding(true));
+        MessageBox.Show("模板已保存：" + dlg.FileName + "\n按模板填好后点「导入银行对账单」（Excel 文件请先另存为 CSV 再导入）。");
+    }
+    async void OnImportStatement(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        var dlg = new OpenFileDialog { Filter = "对账单 (*.csv;*.txt;*.tsv)|*.csv;*.txt;*.tsv|所有文件 (*.*)|*.*" };
+        if (dlg.ShowDialog() != true) return;
+        var rows = new List<object>();
+        foreach (var line in System.IO.File.ReadAllLines(dlg.FileName))
+        {
+            var parts = line.Split(line.Contains('\t') ? '\t' : ',').Select(s => s.Trim().Trim('"')).ToArray();
+            if (parts.Length < 5 || !DateTime.TryParse(parts[0], out var dt)) continue;
+            rows.Add(new { date = dt.ToString("yyyy-MM-dd"), summary = parts[1], income = Num(parts[2]), expense = Num(parts[3]), balance = Num(parts[4]) });
+        }
+        if (rows.Count == 0) { MessageBox.Show("没读到有效行，请按模板格式：日期,摘要,收入,支出,余额（Excel 请另存为 CSV）"); return; }
+        var doc = await ApiPost("/api/cashier/import", new { bookId = book, subjectCode = CashierSubj(), rows });
+        if (doc == null) return;
+        await SyncAsync();
+        CashierHint.Text = $"对账单已导入 {doc.Value.GetProperty("count").GetInt32()} 条，可点「自动对账」。";
+        RefreshGrids();
+    }
+    void OnAddStatement(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        if (!DateTime.TryParse(StmtDateBox.Text.Trim(), out var dt)) { MessageBox.Show("日期格式 yyyy-MM-dd"); return; }
+        string id = Guid.NewGuid().ToString("N"); string subj = CashierSubj();
+        double inc = Num(StmtIncomeBox.Text), exp = Num(StmtExpenseBox.Text), bal = Num(StmtBalanceBox.Text);
+        ExecLocal("INSERT INTO cache_bank_stmt(id,book_id,subject_code,entry_date,summary,income,expense,balance,matched,matched_line_id,source,version,deleted) VALUES($id,$b,$s,$d,$sum,$inc,$exp,$bal,0,'','登记',1,0)",
+            ("$id", id), ("$b", book), ("$s", subj), ("$d", dt.ToString("yyyy-MM-dd")), ("$sum", StmtSummaryBox.Text.Trim()), ("$inc", inc), ("$exp", exp), ("$bal", bal));
+        QueueChange("bank_statements", new() { ["id"] = id, ["book_id"] = book, ["subject_code"] = subj, ["entry_date"] = dt.ToString("yyyy-MM-dd"), ["summary"] = StmtSummaryBox.Text.Trim(), ["income"] = inc.ToString(), ["expense"] = exp.ToString(), ["balance"] = bal.ToString(), ["matched"] = "0", ["matched_line_id"] = "", ["source"] = "登记" });
+        CashierHint.Text = "对账单已登记一行。";
+        RefreshGrids();
+    }
+    async void OnReconcile(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        await SyncAsync();
+        var doc = await ApiPost("/api/cashier/reconcile", new Dictionary<string, string> { ["book_id"] = book, ["subject_code"] = CashierSubj(), ["ym"] = _curMonth });
+        if (doc == null) return;
+        await SyncAsync();
+        CashierHint.Text = $"自动对账完成：勾对 {doc.Value.GetProperty("matched").GetInt32()} 条，未达对账单 {doc.Value.GetProperty("unmatched_statement").GetInt32()} 条，未达账面 {doc.Value.GetProperty("unmatched_book").GetInt32()} 条。";
+        RefreshGrids(); BuildRecon();
+    }
+    List<string[]> BuildRecon()
+    {
+        string cur = CurBook(), subj = CashierSubj();
+        var subjRow = QueryLocal("SELECT direction, COALESCE(opening,0) AS opening FROM cache_subjects WHERE book_id=$b AND code=$s AND deleted=0", ("$b", cur), ("$s", subj));
+        double bookBal = subjRow.Count > 0 ? Convert.ToDouble(subjRow[0]["opening"] ?? 0) * ((string?)subjRow[0]["direction"] == "贷" ? -1 : 1) : 0;
+        var sum = QueryLocal("SELECT COALESCE(SUM(l.debit-l.credit),0) AS s FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym<=$m", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+        bookBal = Math.Round(bookBal + Convert.ToDouble(sum[0]["s"] ?? 0), 2);
+        var last = QueryLocal("SELECT balance FROM cache_bank_stmt WHERE deleted=0 AND book_id=$b AND subject_code=$s AND substr(entry_date,1,7)<=$m ORDER BY entry_date DESC, version DESC LIMIT 1", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+        double stmtBal = last.Count > 0 ? Convert.ToDouble(last[0]["balance"] ?? 0) : 0;
+        var unBook = QueryLocal("SELECT v.vdate, v.vno, v.summary, l.debit, l.credit FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym=$m AND l.id NOT IN (SELECT matched_line_id FROM cache_bank_stmt WHERE matched=1 AND matched_line_id<>'') ORDER BY v.vdate", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+        var unStmt = QueryLocal("SELECT entry_date, summary, income, expense FROM cache_bank_stmt WHERE deleted=0 AND book_id=$b AND subject_code=$s AND matched=0 AND substr(entry_date,1,7)=$m ORDER BY entry_date", ("$b", cur), ("$s", subj), ("$m", _curMonth));
+        double adjBook = Math.Round(bookBal + unStmt.Sum(r => Convert.ToDouble(r["income"] ?? 0) - Convert.ToDouble(r["expense"] ?? 0)), 2);
+        double adjStmt = Math.Round(stmtBal + unBook.Sum(r => Convert.ToDouble(r["debit"] ?? 0) - Convert.ToDouble(r["credit"] ?? 0)), 2);
+        var rows = new List<string[]> { new[] { "账面余额", "", "", Money(bookBal) } };
+        foreach (var r in unStmt) rows.Add(new[] { "加/减：银行已收付企业未入账", $"{r["entry_date"]} {r["summary"]}", Money(Convert.ToDouble(r["income"] ?? 0) - Convert.ToDouble(r["expense"] ?? 0)), "" });
+        rows.Add(new[] { "调节后账面余额", "", "", Money(adjBook) });
+        rows.Add(new[] { "对账单余额", "", "", Money(stmtBal) });
+        foreach (var r in unBook) rows.Add(new[] { "加/减：企业已收付银行未入账", $"{r["vdate"]} {r["vno"]} {r["summary"]}", Money(Convert.ToDouble(r["debit"] ?? 0) - Convert.ToDouble(r["credit"] ?? 0)), "" });
+        rows.Add(new[] { "调节后对账单余额", "", "", Money(adjStmt) });
+        rows.Add(new[] { "校验", Math.Abs(adjBook - adjStmt) < 0.01 ? "调节后相符 ✓" : "调节后不符，请查未达账项", "", Money(adjBook - adjStmt) });
+        ReconGrid.ItemsSource = rows.Select(r => new { 项目 = r[0], 明细 = r[1], 金额 = r[2], 余额 = r[3] }).ToList();
+        return rows;
+    }
+    void OnReconciliation(object sender, RoutedEventArgs e) { BuildRecon(); CashierHint.Text = "余额调节表已生成（未达账项见表内明细）。"; }
+    void OnExportRecon(object sender, RoutedEventArgs e) => ExportCsv("银行存款余额调节表", new[] { "项目", "明细", "金额", "余额" }, BuildRecon());
+    void OnPrintJournal(object sender, RoutedEventArgs e) => PrintGrid(JournalGrid, "日记账 " + _curMonth);
+    // 辅助核算
+    (string cat, string itemId) AuxOf(string book, string subjectCode, string auxName)
+    {
+        if (auxName == "") return ("", "");
+        var s = QueryLocal("SELECT COALESCE(aux_category,'') AS ac FROM cache_subjects WHERE book_id=$b AND code=$c AND deleted=0", ("$b", book), ("$c", subjectCode));
+        string cat = s.Count > 0 ? (string?)s[0]["ac"] ?? "" : "";
+        if (cat == "") cat = "部门";
+        var it = QueryLocal("SELECT id FROM cache_aux_items WHERE book_id=$b AND category=$cat AND name=$n AND deleted=0", ("$b", book), ("$cat", cat), ("$n", auxName));
+        return (cat, it.Count > 0 ? (string)it[0]["id"]! : "");
+    }
+    void RefreshAux(string cur)
+    {
+        if (AuxItemsGrid == null) return;
+        var rows = QueryLocal("SELECT * FROM cache_aux_items WHERE deleted=0 AND book_id=$b ORDER BY category, code", ("$b", cur));
+        _auxIds = rows.Select(d => (string)d["id"]!).ToList();
+        AuxItemsGrid.ItemsSource = rows.Select(d => new { 类别 = d["category"], 编码 = d["code"], 名称 = d["name"] }).ToList();
+        RefreshAuxBalance(cur);
+    }
+    List<string[]> AuxBalanceRows(string cur)
+    {
+        string cat = ComboText(AuxQueryCatBox); if (cat == "全部") cat = "";
+        return QueryLocal("SELECT COALESCE(l.aux_category,'') AS category, l.aux_item_name AS item, l.subject_code, l.subject_name, SUM(l.debit) AS dr, SUM(l.credit) AS cr FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND v.ym<=$m AND COALESCE(l.aux_item_name,'')<>'' AND ($c='' OR l.aux_category=$c) GROUP BY l.aux_category, l.aux_item_name, l.subject_code ORDER BY l.aux_category, l.aux_item_name, l.subject_code", ("$b", cur), ("$m", _curMonth), ("$c", cat))
+            .Select(d => new[] { $"{d["category"]}", $"{d["item"]}", $"{d["subject_code"]} {d["subject_name"]}", Money(d["dr"]), Money(d["cr"]), Money(Convert.ToDouble(d["dr"] ?? 0) - Convert.ToDouble(d["cr"] ?? 0)) }).ToList();
+    }
+    void RefreshAuxBalance(string cur)
+    {
+        if (AuxBalanceGrid == null) return;
+        AuxBalanceGrid.ItemsSource = AuxBalanceRows(cur).Select(r => new { 类别 = r[0], 辅助项 = r[1], 科目 = r[2], 借方合计 = r[3], 贷方合计 = r[4], 余额 = r[5] }).ToList();
+    }
+    void OnSaveAuxItem(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        string cat = ComboText(AuxCatBox), code = AuxCodeBox.Text.Trim(), name = AuxNameBox.Text.Trim();
+        if (code == "" || name == "") { MessageBox.Show("请填辅助项编码和名称"); return; }
+        var exist = QueryLocal("SELECT id FROM cache_aux_items WHERE book_id=$b AND category=$cat AND code=$c AND deleted=0", ("$b", book), ("$cat", cat), ("$c", code));
+        string id = exist.Count > 0 ? (string)exist[0]["id"]! : Guid.NewGuid().ToString("N");
+        ExecLocal("INSERT INTO cache_aux_items(id,book_id,category,code,name,version,deleted) VALUES($id,$b,$cat,$c,$n,1,0) ON CONFLICT(id) DO UPDATE SET category=$cat,code=$c,name=$n",
+            ("$id", id), ("$b", book), ("$cat", cat), ("$c", code), ("$n", name));
+        QueueChange("aux_items", new() { ["id"] = id, ["book_id"] = book, ["category"] = cat, ["code"] = code, ["name"] = name });
+        AuxHint.Text = $"辅助项已保存：{cat} {code} {name}。到「科目」页给科目挂「{cat}」，录凭证时填辅助项名称即可。";
+        RefreshGrids();
+    }
+    void OnDeleteAuxItem(object sender, RoutedEventArgs e)
+    {
+        int sel = AuxItemsGrid.SelectedIndex;
+        if (sel < 0 || sel >= _auxIds.Count) { MessageBox.Show("请先在档案列表选中要删除的辅助项"); return; }
+        if (!Can("aux", "delete") && !_isAdmin) { MessageBox.Show("无辅助核算删除权限"); return; }
+        string id = _auxIds[sel];
+        var row = QueryLocal("SELECT book_id, category, code, name FROM cache_aux_items WHERE id=$id", ("$id", id));
+        ExecLocal("UPDATE cache_aux_items SET deleted=1 WHERE id=$id", ("$id", id));
+        if (row.Count > 0) QueueChange("aux_items", new() { ["id"] = id, ["book_id"] = $"{row[0]["book_id"]}", ["category"] = $"{row[0]["category"]}", ["code"] = $"{row[0]["code"]}", ["name"] = $"{row[0]["name"]}" }, deleted: true);
+        AuxHint.Text = "辅助项已删除（历史凭证上的辅助项名称保留）。";
+        RefreshGrids();
+    }
+    void OnRefreshAuxBalance(object sender, RoutedEventArgs e) { RefreshAuxBalance(CurBook()); AuxHint.Text = "辅助余额已刷新（截至顶栏所选月份）。"; }
+    void OnExportAuxBalance(object sender, RoutedEventArgs e) => ExportCsv("辅助余额表", new[] { "类别", "辅助项", "科目", "借方合计", "贷方合计", "余额" }, AuxBalanceRows(CurBook()));
+    void OnPrintAuxBalance(object sender, RoutedEventArgs e) => PrintGrid(AuxBalanceGrid, "辅助余额表");
+
+    // F3 / Ctrl+S：保存（按当前页映射已有保存动作；无保存动作的页返回 false 不设假键）
+    bool ShortcutSave()
+    {
+        var none = new RoutedEventArgs();
+        switch (_curPage)
+        {
+            case "voucher": OnNewVoucher(this, none); return true;
+            case "bookset": OnNewBook(this, none); return true;
+            case "subject": OnNewSubject(this, none); return true;
+            case "invoice": OnNewInvoice(this, none); return true;
+            case "users": OnCreateUser(this, none); return true;
+            case "arap": OnNewArap(this, none); return true;
+            case "stock": OnNewStock(this, none); return true;
+            case "payroll": OnNewPayroll(this, none); return true;
+            case "assets": OnSaveAsset(this, none); return true;
+            case "cashier": OnAddStatement(this, none); return true;
+            case "aux": OnSaveAuxItem(this, none); return true;
+            default: return false;
+        }
+    }
+
+    // Ctrl+N：新建（清空当前页录入框并聚焦首字段；账套页取消编辑回到新建）
+    bool ShortcutNew()
+    {
+        switch (_curPage)
+        {
+            case "voucher":
+                VSummaryBox.Text = ""; VDebitBox.Text = ""; VCreditBox.Text = ""; VAmountBox.Text = "";
+                ShowPage("voucher"); VSummaryBox.Focus(); return true;
+            case "bookset":
+                OnCancelEditBook(this, new RoutedEventArgs()); BookNameBox.Focus(); return true;
+            case "subject": case "invoice": case "users": case "arap": case "stock": case "payroll": case "assets": case "cashier": case "aux":
+                ClearPageInputs(); FocusPageSearch(); return true;
+            default: return false;
+        }
+    }
+
+    // F8 / Ctrl+E：导出（按当前页映射已有导出动作）
+    bool ShortcutExport()
+    {
+        var none = new RoutedEventArgs();
+        switch (_curPage)
+        {
+            case "voucher": OnExportVouchers(this, none); return true;
+            case "ledger": OnExportBalance(this, none); return true;
+            case "report": OnExportBsExcel(this, none); return true;
+            case "invoice": OnExportInvoices(this, none); return true;
+            case "users": OnExportUsers(this, none); return true;
+            case "bookset": OnExportBookJson(this, none); return true;
+            case "assets": OnExportAssets(this, none); return true;
+            case "cashier": OnExportRecon(this, none); return true;
+            case "aux": OnExportAuxBalance(this, none); return true;
+            default: return false;
+        }
+    }
+
+    // F7 / Ctrl+P：打印（报表页打印双表；其余列表页打印当前表格）
+    bool ShortcutPrint()
+    {
+        var none = new RoutedEventArgs();
+        switch (_curPage)
+        {
+            case "report": OnPrintReport(this, none); return true;
+            case "voucher": PrintGrid(VouchersGrid, "凭证列表 " + _curMonth); return true;
+            case "ledger": PrintGrid(BalanceGrid, "科目余额表 " + _curMonth); return true;
+            case "bookset": PrintGrid(BooksGrid, "账套列表"); return true;
+            case "invoice": PrintGrid(InvGrid, "发票台账"); return true;
+            case "subject": PrintGrid(SubjectsGrid, "科目表"); return true;
+            case "users": PrintGrid(UsersGrid, "员工列表"); return true;
+            case "logs": PrintGrid(LogsGrid, "操作日志"); return true;
+            case "arap": PrintGrid(ArapGrid, "应收应付"); return true;
+            case "stock": PrintGrid(StockGrid, "库存"); return true;
+            case "payroll": PrintGrid(PayrollGrid, "工资表 " + _curMonth); return true;
+            case "chat": PrintGrid(ChatFilesGrid, "聊天文件列表"); return true;
+            case "assets": PrintGrid(AssetsGrid, "固定资产清单"); return true;
+            case "cashier": PrintGrid(JournalGrid, "日记账 " + _curMonth); return true;
+            case "aux": PrintGrid(AuxBalanceGrid, "辅助余额表"); return true;
+            default: return false;
+        }
+    }
+
+    void PrintGrid(DataGrid grid, string title)
+    {
+        var items = grid.ItemsSource as System.Collections.IEnumerable;
+        var rows = new List<object>();
+        if (items != null) foreach (var it in items) if (it != null) rows.Add(it);
+        if (rows.Count == 0) { MessageBox.Show("当前表格无数据可打印。"); return; }
+        var props = rows[0].GetType().GetProperties();
+        var dlg = new PrintDialog();
+        if (dlg.ShowDialog() != true) return;
+        var doc = new System.Windows.Documents.FlowDocument
+        { PageWidth = dlg.PrintableAreaWidth, PageHeight = dlg.PrintableAreaHeight, PagePadding = new Thickness(40) };
+        doc.Blocks.Add(new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(title))
+        { FontSize = 18, FontWeight = FontWeights.Bold });
+        var table = new System.Windows.Documents.Table();
+        foreach (var _ in props) table.Columns.Add(new System.Windows.Documents.TableColumn());
+        var group = new System.Windows.Documents.TableRowGroup();
+        var head = new System.Windows.Documents.TableRow();
+        foreach (var p in props)
+            head.Cells.Add(new System.Windows.Documents.TableCell(
+                new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(p.Name)) { FontWeight = FontWeights.Bold }));
+        group.Rows.Add(head);
+        foreach (var r in rows)
+        {
+            var tr = new System.Windows.Documents.TableRow();
+            foreach (var p in props)
+                tr.Cells.Add(new System.Windows.Documents.TableCell(
+                    new System.Windows.Documents.Paragraph(new System.Windows.Documents.Run(p.GetValue(r)?.ToString() ?? ""))));
+            group.Rows.Add(tr);
+        }
+        table.RowGroups.Add(group);
+        doc.Blocks.Add(table);
+        dlg.PrintDocument(((System.Windows.Documents.IDocumentPaginatorSource)doc).DocumentPaginator, title);
+    }
+
+    // Ctrl+D：删除选中（仅账套页有删除选中账套的真功能，带原有二次确认）
+    bool ShortcutDelete()
+    {
+        if (_curPage != "bookset") return false;
+        var item = BooksGrid.SelectedItem;
+        if (item == null) { MessageBox.Show("请先在账套列表选中要删除的账套。"); return true; }
+        var id = item.GetType().GetProperty("Id")?.GetValue(item)?.ToString() ?? "";
+        if (id == "") return false;
+        OnDeleteBook(new Button { Tag = id }, new RoutedEventArgs());
+        return true;
+    }
+
+    // F6 / Ctrl+F：聚焦当前页查询/首录入框
+    void FocusPageSearch()
+    {
+        TextBox? box = _curPage switch
+        {
+            "bookset" => BookKeyBox,
+            "voucher" => VSummaryBox,
+            "subject" => SubjCodeBox,
+            "invoice" => InvNoBox,
+            "users" => NewUserBox,
+            "chat" => ChatInput,
+            _ => FirstTextBox(PageEl(_curPage))
+        };
+        box?.Focus(); box?.SelectAll();
+    }
+
+    TextBox? FirstTextBox(DependencyObject root)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is TextBox tb && tb.Visibility == Visibility.Visible) return tb;
+            var found = FirstTextBox(child);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    void ClearPageInputs()
+    {
+        void Walk(DependencyObject root)
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is TextBox tb) tb.Text = "";
+                Walk(child);
+            }
+        }
+        Walk(PageEl(_curPage));
+    }
+
+    // ===== 自定义快捷键（Han 2026-12-22：右击2下任意按钮自定义；设置页统一管理）=====
+    static readonly Dictionary<string, string> PageNames = new()
+    {
+        ["home"] = "首页", ["bookset"] = "账套", ["voucher"] = "凭证", ["ledger"] = "账簿",
+        ["report"] = "报表", ["invoice"] = "发票", ["subject"] = "科目", ["close"] = "结账",
+        ["users"] = "员工", ["logs"] = "日志", ["chat"] = "聊天文件", ["settings"] = "设置",
+        ["theme"] = "主题", ["help"] = "帮助", ["arap"] = "应收应付", ["stock"] = "库存",
+        ["payroll"] = "工资", ["assets"] = "固定资产", ["cashier"] = "出纳管理", ["aux"] = "辅助核算", ["nav"] = "导航栏", ["login"] = "登录页", ["top"] = "顶部栏"
+    };
+    static string PageDisplay(string page) => PageNames.TryGetValue(page, out var n) ? n : page;
+
+    void LoadCustomShortcuts()
+    {
+        _customKeys.Clear();
+        try
+        {
+            var rows = QueryLocal("SELECT v FROM meta WHERE k='custom_shortcuts'");
+            if (rows.Count == 0 || rows[0]["v"] is not string json || json == "") return;
+            using var doc = JsonDocument.Parse(json);
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                var v = p.Value;
+                _customKeys[p.Name] = (v.GetProperty("combo").GetString() ?? "",
+                    v.GetProperty("name").GetString() ?? "", v.GetProperty("page").GetString() ?? "");
+            }
+        }
+        catch { _customKeys.Clear(); }
+    }
+    void SaveCustomShortcuts()
+    {
+        var obj = _customKeys.ToDictionary(kv => kv.Key,
+            kv => new Dictionary<string, string> { ["combo"] = kv.Value.combo, ["name"] = kv.Value.name, ["page"] = kv.Value.page });
+        ExecLocal("INSERT INTO meta(k,v) VALUES('custom_shortcuts',$v) ON CONFLICT(k) DO UPDATE SET v=$v",
+            ("$v", JsonSerializer.Serialize(obj)));
+        RefreshCustomShortcutLists();
+    }
+
+    static string KeyPart(System.Windows.Input.Key key)
+    {
+        var s = key.ToString();
+        if (s.Length == 2 && s[0] == 'D' && char.IsDigit(s[1])) return s[1].ToString();
+        if (s.StartsWith("NumPad") && s.Length == 7) return s[6].ToString();
+        return s;
+    }
+    static string ComboOf(System.Windows.Input.Key key, System.Windows.Input.ModifierKeys mod)
+    {
+        var parts = new List<string>();
+        if ((mod & System.Windows.Input.ModifierKeys.Control) != 0) parts.Add("Ctrl");
+        if ((mod & System.Windows.Input.ModifierKeys.Alt) != 0) parts.Add("Alt");
+        if ((mod & System.Windows.Input.ModifierKeys.Shift) != 0) parts.Add("Shift");
+        parts.Add(KeyPart(key));
+        return string.Join("+", parts);
+    }
+    static readonly HashSet<string> BuiltinCombos = new()
+    {
+        "F1","F2","F3","F4","F5","F6","F7","F8","Ctrl+S","Ctrl+N","Ctrl+F","Ctrl+P","Ctrl+E","Ctrl+D",
+        "Ctrl+Enter","Escape","Alt+1","Alt+2","Alt+3","Alt+4","Alt+5","Alt+6","Alt+7","Alt+8","Alt+9","Alt+0"
+    };
+
+    IEnumerable<ButtonBase> AllButtons()
+    {
+        var list = new List<ButtonBase>();
+        void Walk(DependencyObject root)
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is ButtonBase b) list.Add(b);
+                Walk(child);
+            }
+        }
+        Walk(this);
+        return list;
+    }
+    static string ButtonDisplayName(ButtonBase b)
+    {
+        string? text = b.Content switch
+        {
+            string s => s,
+            StackPanel sp => string.Join(" ", sp.Children.OfType<TextBlock>().Select(t => t.Text)),
+            TextBlock tb => tb.Text,
+            _ => null
+        };
+        text = (text ?? "").Trim();
+        if (text == "") text = (b.ToolTip as string ?? "").Trim();
+        if (text == "") text = b.Name != "" ? b.Name : "按钮";
+        return text.Length > 30 ? text[..30] : text;
+    }
+    string ButtonPage(ButtonBase b)
+    {
+        DependencyObject? cur = b;
+        while (cur != null)
+        {
+            if (cur is FrameworkElement fe && fe.Name.StartsWith("Page") && fe.Name.Length > 4)
+            {
+                var k = char.ToLower(fe.Name[4]) + fe.Name[5..];
+                if (PageKeys.Contains(k)) return k;
+            }
+            if (cur is FrameworkElement f2 && f2.Name == "NavPanel") return "nav";
+            if (cur is FrameworkElement f3 && f3.Name == "LoginPanel") return "login";
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return "top";
+    }
+    // 标识优先控件名；列表行按钮（如账套进入/删除）用 Tag 区分，避免快捷键触发错行
+    string ButtonBaseKey(ButtonBase b, string page, string name) =>
+        page + "|" + (b.Name != "" ? "#" + b.Name
+            : b.Tag is string tag && tag != "" ? name + "@" + tag : name);
+    string ButtonKey(ButtonBase b, out string name, out string page)
+    {
+        name = ButtonDisplayName(b); page = ButtonPage(b);
+        var baseKey = ButtonBaseKey(b, page, name);
+        var same = AllButtons().Where(o => ButtonBaseKey(o, ButtonPage(o), ButtonDisplayName(o)) == baseKey).ToList();
+        if (same.Count <= 1) return baseKey;
+        int idx = same.IndexOf(b);
+        return baseKey + "|" + (idx < 0 ? 0 : idx);
+    }
+    ButtonBase? FindButtonByKey(string keyId)
+    {
+        foreach (var b in AllButtons())
+            if (ButtonKey(b, out _, out _) == keyId) return b;
+        return null;
+    }
+
+    // 右击2下任意按钮 -> 自定义快捷键对话框（单次右键不干扰）
+    void OnButtonRightDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (_shortcutDialogOpen) return;
+        DependencyObject? cur = e.OriginalSource as DependencyObject;
+        ButtonBase? btn = null;
+        while (cur != null && cur != this)
+        {
+            if (cur is ButtonBase bb) { btn = bb; break; }
+            if (cur is TextBox || cur is PasswordBox || cur is ComboBox) return;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        if (btn == null) return;
+        var now = DateTime.Now;
+        if (_lastRightBtn == btn && (now - _lastRightTime).TotalMilliseconds <= 700)
+        {
+            _lastRightBtn = null;
+            e.Handled = true;
+            var keyId = ButtonKey(btn, out var name, out var page);
+            OpenCustomShortcutDialog(keyId, name, page);
+        }
+        else { _lastRightBtn = btn; _lastRightTime = now; }
+    }
+
+    void OpenCustomShortcutDialog(string keyId, string name, string page)
+    {
+        if (_shortcutDialogOpen) return;
+        _shortcutDialogOpen = true;
+        string? captured = null;
+        var hasCustom = _customKeys.TryGetValue(keyId, out var cur);
+        var win = new Window
+        {
+            Title = "自定义快捷键", Width = 480, SizeToContent = SizeToContent.Height,
+            Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false
+        };
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(new TextBlock { Text = $"为「{name}」设置快捷键", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(Color.FromRgb(0x1E, 0x3A, 0x8A)) });
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"所在板块：{PageDisplay(page)}　当前快捷键：{(hasCustom ? cur.combo : "无（未自定义）")}",
+            FontSize = 13, Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)), Margin = new Thickness(0, 6, 0, 12)
+        });
+        var captureText = new TextBlock
+        {
+            Text = "点击这里，然后按下新的快捷键组合\nCtrl/Alt/Shift + 字母/数字/F键，或单独 F1~F12；Esc 取消",
+            FontSize = 14, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap
+        };
+        var capture = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0xEE, 0xF2, 0xFF)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xC7, 0xD2, 0xFE)), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10), Padding = new Thickness(16), Focusable = true, Child = captureText
+        };
+        panel.Children.Add(capture);
+        var status = new TextBlock { FontSize = 13, Foreground = new SolidColorBrush(Color.FromRgb(0xB9, 0x1C, 0x1C)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) };
+        panel.Children.Add(status);
+        var saveBtn = new Button { Content = "保存", IsEnabled = false, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(18, 8, 18, 8) };
+        var clearBtn = new Button { Content = "清除自定义", IsEnabled = hasCustom, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(14, 8, 14, 8) };
+        var cancelBtn = new Button { Content = "取消", Padding = new Thickness(18, 8, 18, 8) };
+        var row = new WrapPanel { Margin = new Thickness(0, 16, 0, 0) };
+        row.Children.Add(saveBtn); row.Children.Add(clearBtn); row.Children.Add(cancelBtn);
+        panel.Children.Add(row);
+        win.Content = panel;
+
+        capture.MouseLeftButtonDown += (_, _) => capture.Focus();
+        win.PreviewKeyDown += (_, e) =>
+        {
+            var key = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
+            if (key is System.Windows.Input.Key.LeftCtrl or System.Windows.Input.Key.RightCtrl
+                or System.Windows.Input.Key.LeftAlt or System.Windows.Input.Key.RightAlt
+                or System.Windows.Input.Key.LeftShift or System.Windows.Input.Key.RightShift
+                or System.Windows.Input.Key.LWin or System.Windows.Input.Key.RWin) return;
+            e.Handled = true;
+            if (key == System.Windows.Input.Key.Escape) { win.Close(); return; }
+            var mod = System.Windows.Input.Keyboard.Modifiers;
+            bool isF = key >= System.Windows.Input.Key.F1 && key <= System.Windows.Input.Key.F12;
+            bool isMain = (key >= System.Windows.Input.Key.A && key <= System.Windows.Input.Key.Z)
+                || (key >= System.Windows.Input.Key.D0 && key <= System.Windows.Input.Key.D9)
+                || (key >= System.Windows.Input.Key.NumPad0 && key <= System.Windows.Input.Key.NumPad9) || isF
+                || key is System.Windows.Input.Key.Delete or System.Windows.Input.Key.Insert
+                or System.Windows.Input.Key.Home or System.Windows.Input.Key.End
+                or System.Windows.Input.Key.PageUp or System.Windows.Input.Key.PageDown;
+            if (!isMain) { status.Text = "这个键不能用作快捷键，请按字母、数字或 F 键组合。"; return; }
+            if (!isF && mod == System.Windows.Input.ModifierKeys.None)
+            { status.Text = "单按字母/数字会和打字冲突，请加 Ctrl、Alt 或 Shift 组合（F 键可单独用）。"; return; }
+            captured = ComboOf(key, mod);
+            captureText.Text = "新快捷键：" + captured;
+            status.Text = "";
+            saveBtn.IsEnabled = true;
+        };
+        saveBtn.Click += (_, _) =>
+        {
+            if (captured == null) return;
+            var other = _customKeys.FirstOrDefault(kv => kv.Key != keyId && kv.Value.combo == captured);
+            if (other.Key != null)
+            {
+                var r = MessageBox.Show($"「{captured}」已被「{other.Value.name}」（{PageDisplay(other.Value.page)}）使用。\n点「是」覆盖（对方的自定义将被移除），点「否」改按其他组合。",
+                    "快捷键冲突", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                if (r != MessageBoxResult.Yes) { capture.Focus(); return; }
+                _customKeys.Remove(other.Key);
+            }
+            else if (BuiltinCombos.Contains(captured))
+            {
+                var r = MessageBox.Show($"「{captured}」是软件内置快捷键。保存后自定义将优先于内置功能。\n确定覆盖吗？",
+                    "与内置快捷键冲突", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                if (r != MessageBoxResult.Yes) { capture.Focus(); return; }
+            }
+            _customKeys[keyId] = (captured, name, page);
+            SaveCustomShortcuts();
+            win.Close();
+            MessageBox.Show($"已保存：「{name}」快捷键 {captured}，立即生效。", "自定义快捷键");
+        };
+        clearBtn.Click += (_, _) =>
+        {
+            _customKeys.Remove(keyId);
+            SaveCustomShortcuts();
+            win.Close();
+            MessageBox.Show($"已清除「{name}」的自定义快捷键。", "自定义快捷键");
+        };
+        cancelBtn.Click += (_, _) => win.Close();
+        win.Closed += (_, _) => _shortcutDialogOpen = false;
+        win.Loaded += (_, _) => capture.Focus();
+        win.ShowDialog();
+    }
+
+    bool TryCustomShortcut(System.Windows.Input.Key key, System.Windows.Input.ModifierKeys mod)
+    {
+        if (_customKeys.Count == 0) return false;
+        if (key is System.Windows.Input.Key.LeftCtrl or System.Windows.Input.Key.RightCtrl
+            or System.Windows.Input.Key.LeftAlt or System.Windows.Input.Key.RightAlt
+            or System.Windows.Input.Key.LeftShift or System.Windows.Input.Key.RightShift) return false;
+        bool ctrlAlt = (mod & (System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Alt)) != 0;
+        bool isF = key >= System.Windows.Input.Key.F1 && key <= System.Windows.Input.Key.F12;
+        // 输入框内：无 Ctrl/Alt 的组合不触发，避免打字误触
+        if (!ctrlAlt && !isF && System.Windows.Input.Keyboard.FocusedElement is TextBox or PasswordBox) return false;
+        var combo = ComboOf(key, mod);
+        var hit = _customKeys.FirstOrDefault(kv => kv.Value.combo == combo);
+        if (hit.Key == null) return false;
+        var (c, name, page) = hit.Value;
+        var btn = FindButtonByKey(hit.Key);
+        if (btn == null)
+        {
+            MessageBox.Show($"按钮「{name}」（{PageDisplay(page)}）当前不在界面上（可能在列表行里），请先打开对应板块再按 {c}。", "自定义快捷键");
+            return true;
+        }
+        if (PageKeys.Contains(page) && _curPage != page) ShowPage(page);
+        if (!btn.IsEnabled)
+        {
+            MessageBox.Show($"按钮「{name}」当前不可用（灰色状态），快捷键 {c} 未执行。", "自定义快捷键");
+            return true;
+        }
+        if (btn is RadioButton rb) rb.IsChecked = true;
+        btn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, btn));
+        return true;
+    }
+
+    void RefreshCustomShortcutLists()
+    {
+        if (CustomShortcutList == null || CustomShortcutHelpList == null) return;
+        CustomShortcutList.Children.Clear();
+        CustomShortcutHelpList.Children.Clear();
+        if (_customKeys.Count == 0)
+        {
+            var hint = "暂无自定义快捷键。右击2下任意按钮即可自定义。";
+            CustomShortcutList.Children.Add(new TextBlock { Text = hint, FontSize = 14, Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)) });
+            CustomShortcutHelpList.Children.Add(new TextBlock { Text = hint, FontSize = 14, Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)) });
+            return;
+        }
+        foreach (var kv in _customKeys.OrderBy(k => k.Value.page).ThenBy(k => k.Value.name))
+        {
+            var (combo, name, page) = kv.Value;
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var nameTb = new TextBlock { Text = name, FontSize = 14, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+            var pageTb = new TextBlock { Text = PageDisplay(page), FontSize = 14, Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)), VerticalAlignment = VerticalAlignment.Center };
+            var comboTb = new TextBlock { Text = combo, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x30, 0xA3)), VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(pageTb, 1); Grid.SetColumn(comboTb, 2);
+            grid.Children.Add(nameTb); grid.Children.Add(pageTb); grid.Children.Add(comboTb);
+            var editBtn = new Button { Content = "修改", Tag = kv.Key, Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(12, 6, 12, 6) };
+            editBtn.Click += OnEditCustomShortcut;
+            var delBtn = new Button { Content = "删除", Tag = kv.Key, Padding = new Thickness(12, 6, 12, 6) };
+            delBtn.Click += OnDeleteCustomShortcut;
+            Grid.SetColumn(editBtn, 3); Grid.SetColumn(delBtn, 4);
+            grid.Children.Add(editBtn); grid.Children.Add(delBtn);
+            CustomShortcutList.Children.Add(grid);
+
+            var helpRow = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+            helpRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+            helpRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            helpRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
+            var hCombo = new TextBlock { Text = combo, FontSize = 14, FontWeight = FontWeights.Bold };
+            var hName = new TextBlock { Text = name, FontSize = 14, TextWrapping = TextWrapping.Wrap };
+            var hPage = new TextBlock { Text = PageDisplay(page), FontSize = 14, Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)) };
+            Grid.SetColumn(hName, 1); Grid.SetColumn(hPage, 2);
+            helpRow.Children.Add(hCombo); helpRow.Children.Add(hName); helpRow.Children.Add(hPage);
+            CustomShortcutHelpList.Children.Add(helpRow);
+        }
+    }
+    void OnEditCustomShortcut(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button b && b.Tag is string keyId && _customKeys.TryGetValue(keyId, out var v))
+            OpenCustomShortcutDialog(keyId, v.name, v.page);
+    }
+    void OnDeleteCustomShortcut(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button b && b.Tag is string keyId && _customKeys.TryGetValue(keyId, out var v))
+        {
+            if (MessageBox.Show($"删除「{v.name}」的自定义快捷键 {v.combo}？", "自定义快捷键管理",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            _customKeys.Remove(keyId);
+            SaveCustomShortcuts();
+        }
+    }
+    void OnClearCustomShortcuts(object sender, RoutedEventArgs e)
+    {
+        if (_customKeys.Count == 0) { MessageBox.Show("暂无自定义快捷键。右击2下任意按钮即可自定义。", "自定义快捷键管理"); return; }
+        if (MessageBox.Show($"清除全部 {_customKeys.Count} 个自定义快捷键？内置快捷键不受影响。", "自定义快捷键管理",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        _customKeys.Clear();
+        SaveCustomShortcuts();
+        MessageBox.Show("已清除全部自定义快捷键。", "自定义快捷键管理");
     }
 }
