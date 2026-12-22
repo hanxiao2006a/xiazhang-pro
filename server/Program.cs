@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 // 夏种财务专业版 服务器端：ASP.NET Core 8 + SQLite(WAL)，单一权威数据源
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:8866");
+builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 60 * 1024 * 1024); // 聊天文件上传上限 50MB + 余量
 var app = builder.Build();
 
 var baseDir = AppContext.BaseDirectory;
@@ -78,6 +79,10 @@ CREATE TABLE IF NOT EXISTS settlements(id TEXT PRIMARY KEY, book_id TEXT, doc_id
 CREATE TABLE IF NOT EXISTS invoices(id TEXT PRIMARY KEY, book_id TEXT, kind TEXT, inv_no TEXT, inv_date TEXT, partner_name TEXT, amount REAL, tax REAL, voucher_id TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, book_id TEXT, code TEXT, name TEXT, unit TEXT, cost REAL DEFAULT 0, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stock_moves(id TEXT PRIMARY KEY, book_id TEXT, product_id TEXT, product_name TEXT, kind TEXT, qty REAL, price REAL, mdate TEXT, summary TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS periods(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, locked INTEGER DEFAULT 0, transfer_voucher_id TEXT, closed_by TEXT, closed_at TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS user_perms(user_id TEXT, module TEXT, action TEXT, PRIMARY KEY(user_id, module, action));
+CREATE TABLE IF NOT EXISTS chat_messages(id TEXT PRIMARY KEY, sender TEXT, sender_name TEXT, text TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS chat_files(id TEXT PRIMARY KEY, sender TEXT, sender_name TEXT, name TEXT, size INTEGER, stored TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT DEFAULT 'draft', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 """);
 if (Query("SELECT id FROM users WHERE username='admin'").Count == 0)
@@ -89,6 +94,16 @@ if (Query("SELECT id FROM users WHERE username='admin'").Count == 0)
         foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
             Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
 }
+// v0.3.4: subjects 增加期初余额列（旧库自动补列）
+if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='opening'").Count == 0)
+    Exec("ALTER TABLE subjects ADD COLUMN opening REAL DEFAULT 0");
+// v0.3.4: 补齐结账/聊天/导出模块权限（已有角色也生效）
+foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
+    foreach (var m in new[] { "close", "chat", "export" })
+        Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
+foreach (var (m, acts) in new Dictionary<string, string[]> { ["close"] = new[] { "view" }, ["chat"] = new[] { "view", "add" }, ["export"] = new[] { "view" } })
+    foreach (var a in acts)
+        Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-employee',$m,$a)", ("$m", m), ("$a", a));
 void Log(string user, string action, string detail = "") => Exec("INSERT INTO logs(t,username,action,detail) VALUES($t,$u,$a,$d)", ("$t", Now()), ("$u", user), ("$a", action), ("$d", detail));
 
 // 全局同步序号：所有表的 version 统一取全局递增序号，客户端按水位拉取才不会漏掉新记录
@@ -132,13 +147,18 @@ Dictionary<string, object?>? Auth(HttpRequest req)
 bool Can(Dictionary<string, object?> u, string module, string action)
 {
     if ((string?)u["role_id"] == "role-admin") return true;
+    // v0.3.4 员工细粒度权限：该员工设过专属权限则以专属为准，否则用角色权限
+    if (Query("SELECT 1 FROM user_perms WHERE user_id=$u LIMIT 1", ("$u", u["id"])).Count > 0)
+        return Query("SELECT 1 FROM user_perms WHERE user_id=$u AND module=$m AND action=$a", ("$u", u["id"]), ("$m", module), ("$a", action)).Count > 0;
     return Query("SELECT 1 FROM role_perms WHERE role_id=$r AND module=$m AND action=$a", ("$r", u["role_id"]), ("$m", module), ("$a", action)).Count > 0;
 }
+bool PeriodLocked(string bookId, string ym) =>
+    Query("SELECT 1 FROM periods WHERE book_id=$b AND ym=$y AND locked=1 AND deleted=0", ("$b", bookId), ("$y", ym)).Count > 0;
 object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.3" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.4" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -149,13 +169,14 @@ app.MapPost("/api/login", async (HttpRequest req) =>
     var tok = Guid.NewGuid().ToString("N");
     Exec("INSERT INTO sessions(token,user_id,expires) VALUES($t,$u,$e)", ("$t", tok), ("$u", u[0]["id"]), ("$e", DateTime.UtcNow.AddDays(7).ToString("o")));
     Log((string)u[0]["username"]!, "登录");
-    var perms = Query("SELECT module, action FROM role_perms WHERE role_id=$r", ("$r", u[0]["role_id"]));
+    var perms = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", u[0]["id"]));
+    if (perms.Count == 0) perms = Query("SELECT module, action FROM role_perms WHERE role_id=$r", ("$r", u[0]["role_id"]));
     return Results.Json(new { ok = true, token = tok, user = new { id = u[0]["id"], username = u[0]["username"], name = u[0]["name"], role_id = u[0]["role_id"] }, perms });
 });
 app.MapPost("/api/logout", (HttpRequest req) => { Exec("DELETE FROM sessions WHERE token=$t", ("$t", req.Headers["X-Token"].FirstOrDefault() ?? "")); return Results.Json(new { ok = true }); });
 
 // 通用 CRUD（带版本与软删，供同步）
-string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "payroll" };
+string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "payroll", "periods" };
 app.MapGet("/api/sync/pull", (HttpRequest req) =>
 {
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
@@ -166,6 +187,7 @@ app.MapGet("/api/sync/pull", (HttpRequest req) =>
     data["voucher_lines"] = Query("SELECT * FROM voucher_lines");
     data["role_perms"] = Query("SELECT * FROM role_perms");
     data["book_users"] = Query("SELECT * FROM book_users");
+    data["user_perms"] = Query("SELECT * FROM user_perms");
     var seqRow = Query("SELECT v FROM meta WHERE k='seq'");
     long curSeq = seqRow.Count > 0 ? (long)seqRow[0]["v"]! : 0;
     return Results.Json(new { ok = true, version = curSeq, data });
@@ -182,7 +204,9 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
         foreach (var ch in body.Changes)
         {
             if (!Tables.Contains(ch.Table)) continue;
-            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : ch.Table == "invoices" ? "invoices" : ch.Table == "products" || ch.Table == "stock_moves" ? "inventory" : ch.Table == "payroll" ? "payroll" : "ar_ap";
+            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : ch.Table == "invoices" ? "invoices" : ch.Table == "products" || ch.Table == "stock_moves" ? "inventory" : ch.Table == "payroll" ? "payroll" : ch.Table == "periods" ? "close" : "ar_ap";
+            // 已结账期间凭证不可改删（服务器权威拦截）
+            if (ch.Table == "vouchers" && ch.Fields.TryGetValue("book_id", out var pb) && ch.Fields.TryGetValue("ym", out var py) && PeriodLocked(pb, py)) continue;
             var action = ch.Deleted ? "delete" : "edit";
             if (!Can(u, module, action) && !Can(u, module, "add")) continue;
             var cols = ch.Fields.Keys.Where(k => k.All(c => char.IsLetterOrDigit(c) || c == '_')).ToList();
@@ -219,6 +243,8 @@ app.MapPost("/api/vouchers/audit", async (HttpRequest req) =>
     await writeLock.WaitAsync();
     try
     {
+        var av = Query("SELECT book_id, ym FROM vouchers WHERE id=$id", ("$id", body.GetValueOrDefault("id", "")));
+        if (av.Count > 0 && PeriodLocked((string)av[0]["book_id"]!, (string)av[0]["ym"]!)) return Results.Json(new { ok = false, err = "该期间已结账锁定，不能审核" });
         Exec("UPDATE vouchers SET status='audited', checker=$c, version=$ver, updated_at=$t, updated_by=$u WHERE id=$id AND status='draft'",
             ("$c", u["username"]), ("$ver", NextSeq()), ("$t", Now()), ("$u", u["username"]), ("$id", body.GetValueOrDefault("id", "")));
         Log((string)u["username"]!, "审核凭证", body.GetValueOrDefault("id", ""));
@@ -352,6 +378,304 @@ app.MapPost("/api/backup/restore", async (HttpRequest req) =>
     Log((string)u["username"]!, "恢复备份", "快照已接收，重启服务器后生效");
     return Results.Json(new { ok = true, note = "快照已接收，重启服务器后自动接管" });
 });
+
+// ---------- v0.3.4: 期末结账/反结账 ----------
+app.MapPost("/api/periods/close", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "close", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    string book = b.GetValueOrDefault("book_id", ""), ym = b.GetValueOrDefault("ym", "");
+    if (book == "" || ym.Length != 7) return Results.Json(new { ok = false, err = "参数错误" });
+    await writeLock.WaitAsync();
+    try
+    {
+        if (PeriodLocked(book, ym)) return Results.Json(new { ok = false, err = ym + " 已结账" });
+        // 本月损益类科目（5xxx）已审核凭证发生额，结转到本年利润 3103
+        var rows = Query("SELECT l.subject_code AS code, l.subject_name AS name, SUM(l.debit-l.credit) AS bal FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.book_id=$b AND v.ym=$y AND v.deleted=0 AND v.status='audited' AND l.subject_code LIKE '5%' GROUP BY l.subject_code, l.subject_name", ("$b", book), ("$y", ym));
+        string transferId = "";
+        var lines = new List<(string code, string name, double dr, double cr)>();
+        double net = 0;
+        foreach (var r in rows)
+        {
+            double bal = Convert.ToDouble(r["bal"] ?? 0);
+            if (Math.Abs(bal) < 0.005) continue;
+            net -= bal;
+            lines.Add(((string)r["code"]!, (string?)r["name"] ?? "", bal > 0 ? 0 : -bal, bal > 0 ? bal : 0));
+        }
+        if (lines.Count > 0)
+        {
+            lines.Add(("3103", "本年利润", net >= 0 ? 0 : -net, net >= 0 ? net : 0));
+            transferId = Guid.NewGuid().ToString("N");
+            var cnt = Query("SELECT COUNT(*) AS c FROM vouchers WHERE book_id=$b AND ym=$y AND deleted=0", ("$b", book), ("$y", ym));
+            Exec("INSERT INTO vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,updated_at,updated_by) VALUES($id,$b,$y,$vno,$d,'结转损益','audited',$m,$m,$ver,$t,$m)",
+                ("$id", transferId), ("$b", book), ("$y", ym), ("$vno", "转-" + ((long)cnt[0]["c"]! + 1)), ("$d", ym + "-28"), ("$m", u["username"]), ("$ver", NextSeq()), ("$t", Now()));
+            foreach (var ln in lines)
+                Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary) VALUES($id,$v,$c,$n,$dr,$cr,'结转损益')",
+                    ("$id", Guid.NewGuid().ToString("N")), ("$v", transferId), ("$c", ln.code), ("$n", ln.name), ("$dr", ln.dr), ("$cr", ln.cr));
+        }
+        Exec("INSERT INTO periods(id,book_id,ym,locked,transfer_voucher_id,closed_by,closed_at,version,updated_at,updated_by,deleted) VALUES($id,$b,$y,1,$tv,$by,$t,$ver,$t,$by,0) ON CONFLICT(id) DO UPDATE SET locked=1, transfer_voucher_id=$tv, closed_by=$by, closed_at=$t, version=$ver, updated_at=$t, deleted=0",
+            ("$id", book + "|" + ym), ("$b", book), ("$y", ym), ("$tv", transferId), ("$by", u["username"]), ("$t", Now()), ("$ver", NextSeq()));
+        Log((string)u["username"]!, "期末结账", ym + (transferId == "" ? "（无损益）" : "（已生成结转凭证）"));
+        return Results.Json(new { ok = true, transfer = transferId != "", net });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/periods/reopen", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if ((string?)u["role_id"] != "role-admin" && !Can(u, "close", "delete")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    string book = b.GetValueOrDefault("book_id", ""), ym = b.GetValueOrDefault("ym", "");
+    await writeLock.WaitAsync();
+    try
+    {
+        var p = Query("SELECT transfer_voucher_id FROM periods WHERE book_id=$b AND ym=$y AND locked=1", ("$b", book), ("$y", ym));
+        if (p.Count == 0) return Results.Json(new { ok = false, err = ym + " 未结账" });
+        var tv = (string?)p[0]["transfer_voucher_id"] ?? "";
+        if (tv != "") Exec("UPDATE vouchers SET deleted=1, version=$ver, updated_at=$t WHERE id=$id", ("$ver", NextSeq()), ("$t", Now()), ("$id", tv));
+        Exec("UPDATE periods SET locked=0, transfer_voucher_id='', version=$ver, updated_at=$t WHERE book_id=$b AND ym=$y", ("$ver", NextSeq()), ("$t", Now()), ("$b", book), ("$y", ym));
+        Log((string)u["username"]!, "反结账", ym);
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+// ---------- v0.3.4: 员工细粒度权限 ----------
+app.MapPost("/api/users/perms", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "users", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<UserPermsBody>();
+    if (b == null || string.IsNullOrEmpty(b.UserId)) return Results.Json(new { ok = false, err = "参数错误" });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("DELETE FROM user_perms WHERE user_id=$u", ("$u", b.UserId));
+        foreach (var p in b.Perms ?? new()) Exec("INSERT OR IGNORE INTO user_perms(user_id,module,action) VALUES($u,$m,$a)", ("$u", b.UserId), ("$m", p.Module), ("$a", p.Action));
+        Log((string)u["username"]!, "设置员工权限", b.UserId + " 共 " + (b.Perms?.Count ?? 0) + " 项");
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+// ---------- v0.3.4: 员工数据包导出/导入 + CSV 批量导入 ----------
+app.MapGet("/api/users/export", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if ((string?)u["role_id"] != "role-admin") return Results.Json(Deny());
+    var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
+    foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
+    Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.4", users });
+});
+app.MapPost("/api/users/import", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "users", "add")) return Results.Json(Deny());
+    var text = await new StreamReader(req.Body).ReadToEndAsync();
+    var items = new List<(string un, string name, string pw, string hash, string role, List<PermItem> perms)>();
+    try
+    {
+        if (text.TrimStart().StartsWith("{") || text.TrimStart().StartsWith("["))
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(text);
+            var arr = doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array ? doc.RootElement
+                : doc.RootElement.GetProperty("users");
+            foreach (var e in arr.EnumerateArray())
+            {
+                string G(string k) => e.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() ?? "" : "";
+                var perms = new List<PermItem>();
+                if (e.TryGetProperty("perms", out var pa) && pa.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var pe in pa.EnumerateArray())
+                        perms.Add(new PermItem(pe.GetProperty("module").GetString() ?? "", pe.GetProperty("action").GetString() ?? ""));
+                items.Add((G("username"), G("name"), G("password"), G("pass_hash"), G("role_id") is { Length: > 0 } r ? r : (G("role") == "管理员" || G("role") == "admin" ? "role-admin" : "role-employee"), perms));
+            }
+        }
+        else // CSV: 账号,姓名,密码,角色（首行可为表头）
+        {
+            foreach (var line in text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0))
+            {
+                var f = line.Split(',').Select(x => x.Trim().Trim('"')).ToArray();
+                if (f.Length < 1 || f[0] == "账号" || f[0].Equals("username", StringComparison.OrdinalIgnoreCase)) continue;
+                items.Add((f[0], f.Length > 1 ? f[1] : "", f.Length > 2 ? f[2] : "123456", "",
+                    f.Length > 3 && (f[3] == "管理员" || f[3] == "admin") ? "role-admin" : "role-employee", new List<PermItem>()));
+            }
+        }
+    }
+    catch { return Results.Json(new { ok = false, err = "文件格式不正确（支持员工数据包 JSON 或 CSV：账号,姓名,密码,角色）" }); }
+    await writeLock.WaitAsync();
+    try
+    {
+        int ok = 0, skip = 0;
+        foreach (var it in items)
+        {
+            if (it.un == "" || Query("SELECT id FROM users WHERE lower(username)=lower($u)", ("$u", it.un)).Count > 0) { skip++; continue; }
+            var id = Guid.NewGuid().ToString("N");
+            Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by) VALUES($id,$un,$n,$h,$r,1,$ver,$t,$by)",
+                ("$id", id), ("$un", it.un), ("$n", it.name), ("$h", it.hash != "" ? it.hash : Hash(it.pw == "" ? "123456" : it.pw)), ("$r", it.role), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
+            foreach (var p in it.perms) Exec("INSERT OR IGNORE INTO user_perms(user_id,module,action) VALUES($u,$m,$a)", ("$u", id), ("$m", p.Module), ("$a", p.Action));
+            ok++;
+        }
+        Log((string)u["username"]!, "导入员工", $"成功 {ok} 跳过 {skip}");
+        return Results.Json(new { ok = true, created = ok, skipped = skip });
+    }
+    finally { writeLock.Release(); }
+});
+// ---------- v0.3.4: 导入账套（HTML 版单账套/整库 JSON） ----------
+app.MapPost("/api/import/book", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "books", "add")) return Results.Json(Deny());
+    string mode = req.Query["mode"].FirstOrDefault() ?? ""; // rename=重名改名导入 skip=重名跳过 空=先检查
+    var text = await new StreamReader(req.Body).ReadToEndAsync();
+    System.Text.Json.JsonDocument doc;
+    try { doc = System.Text.Json.JsonDocument.Parse(text); }
+    catch { return Results.Json(new { ok = false, err = "文件不是有效的 JSON" }); }
+    using (doc)
+    {
+        var root = doc.RootElement;
+        var bookList = new List<(System.Text.Json.JsonElement meta, System.Text.Json.JsonElement data)>();
+        if (root.ValueKind == System.Text.Json.JsonValueKind.Object && root.TryGetProperty("books", out var booksArr) && booksArr.ValueKind == System.Text.Json.JsonValueKind.Array)
+            foreach (var bk in booksArr.EnumerateArray())
+                if (bk.TryGetProperty("data", out var d)) bookList.Add((bk, d));
+        if (bookList.Count == 0 && root.TryGetProperty("data", out var single))
+            bookList.Add((root.TryGetProperty("book", out var bm) ? bm : root, single));
+        if (bookList.Count == 0 && root.TryGetProperty("subjects", out _) && root.TryGetProperty("vouchers", out _))
+            bookList.Add((root, root));
+        if (bookList.Count == 0) return Results.Json(new { ok = false, err = "未识别的账套文件（需 HTML 版导出的账套/整库 JSON）" });
+        string GS(System.Text.Json.JsonElement e, string k) => e.ValueKind == System.Text.Json.JsonValueKind.Object && e.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() ?? "" : "";
+        var dupNames = bookList.Select(x => GS(x.meta, "company") is { Length: > 0 } c ? c : GS(x.data, "company"))
+            .Where(c => c != "" && Query("SELECT id FROM books WHERE company=$c AND deleted=0", ("$c", c)).Count > 0).Distinct().ToList();
+        if (dupNames.Count > 0 && mode == "")
+            return Results.Json(new { ok = false, need_confirm = true, duplicates = dupNames, err = "以下账套已存在：" + string.Join("、", dupNames) });
+        await writeLock.WaitAsync();
+        try
+        {
+            int nb = 0, ns = 0, nv = 0, ni = 0, skipped = 0;
+            foreach (var (meta, data) in bookList)
+            {
+                string company = GS(meta, "company") is { Length: > 0 } c0 ? c0 : GS(data, "company");
+                if (company == "") company = "导入账套";
+                if (Query("SELECT id FROM books WHERE company=$c AND deleted=0", ("$c", company)).Count > 0)
+                {
+                    if (mode == "skip") { skipped++; continue; }
+                    company += "（导入" + DateTime.Now.ToString("MMddHHmm") + "）";
+                }
+                string bookId = Guid.NewGuid().ToString("N");
+                string startYm = GS(meta, "startYM") is { Length: 7 } sy ? sy : GS(data, "startYM") is { Length: 7 } sy2 ? sy2 : DateTime.Now.ToString("yyyy-MM");
+                Exec("INSERT INTO books(id,company,tax_no,start_ym,standard,enabled,version,updated_at,updated_by) VALUES($id,$c,$t,$ym,$s,1,$ver,$now,$by)",
+                    ("$id", bookId), ("$c", company), ("$t", GS(meta, "taxNo")), ("$ym", startYm),
+                    ("$s", GS(meta, "standard") is { Length: > 0 } st ? st : "小企业会计准则"), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                nb++;
+                var subjNames = new Dictionary<string, string>();
+                if (data.TryGetProperty("subjects", out var subs) && subs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var se in subs.EnumerateArray())
+                    {
+                        string code = GS(se, "code"); if (code == "") continue;
+                        subjNames[code] = GS(se, "name");
+                        double opening = se.TryGetProperty("opening", out var ov) && ov.ValueKind == System.Text.Json.JsonValueKind.Number ? ov.GetDouble() : 0;
+                        string dir = GS(se, "dir") == "credit" || GS(se, "direction") == "贷" ? "贷" : "借";
+                        Exec("INSERT INTO subjects(id,book_id,code,name,direction,opening,version,updated_at,updated_by) VALUES($id,$b,$c,$n,$d,$o,$ver,$now,$by)",
+                            ("$id", Guid.NewGuid().ToString("N")), ("$b", bookId), ("$c", code), ("$n", GS(se, "name")), ("$d", dir), ("$o", opening), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                        ns++;
+                    }
+                if (data.TryGetProperty("vouchers", out var vchs) && vchs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var ve in vchs.EnumerateArray())
+                    {
+                        string date = GS(ve, "date"); if (date.Length < 7) continue;
+                        string vid = Guid.NewGuid().ToString("N");
+                        string word = GS(ve, "word"); int no = ve.TryGetProperty("no", out var nv2) && nv2.ValueKind == System.Text.Json.JsonValueKind.Number ? nv2.GetInt32() : 0;
+                        bool audited = ve.TryGetProperty("audited", out var av) && av.ValueKind == System.Text.Json.JsonValueKind.True;
+                        Exec("INSERT INTO vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,updated_at,updated_by) VALUES($id,$b,$ym,$vno,$d,$s,$st,$m,$ck,$ver,$now,$by)",
+                            ("$id", vid), ("$b", bookId), ("$ym", date[..7]), ("$vno", (word == "" ? "记" : word) + "-" + no), ("$d", date),
+                            ("$s", GS(ve, "summary")), ("$st", audited ? "audited" : "draft"), ("$m", u["username"]), ("$ck", audited ? u["username"] : ""), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                        nv++;
+                        if (ve.TryGetProperty("lines", out var lns) && lns.ValueKind == System.Text.Json.JsonValueKind.Array)
+                            foreach (var le in lns.EnumerateArray())
+                            {
+                                string code = GS(le, "code") is { Length: > 0 } lc ? lc : GS(le, "subject_code");
+                                double dr = le.TryGetProperty("debit", out var dv) && dv.ValueKind == System.Text.Json.JsonValueKind.Number ? dv.GetDouble() : 0;
+                                double cr = le.TryGetProperty("credit", out var cv) && cv.ValueKind == System.Text.Json.JsonValueKind.Number ? cv.GetDouble() : 0;
+                                Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary) VALUES($id,$v,$c,$n,$dr,$cr,$s)",
+                                    ("$id", Guid.NewGuid().ToString("N")), ("$v", vid), ("$c", code),
+                                    ("$n", subjNames.GetValueOrDefault(code, GS(le, "subject_name"))), ("$dr", dr), ("$cr", cr), ("$s", GS(ve, "summary")));
+                            }
+                    }
+                if (data.TryGetProperty("invoices", out var invs) && invs.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var ie in invs.EnumerateArray())
+                    {
+                        Exec("INSERT INTO invoices(id,book_id,kind,inv_no,inv_date,partner_name,amount,tax,voucher_id,version,updated_at,updated_by) VALUES($id,$b,$k,$no,$d,$p,$a,$t,'',$ver,$now,$by)",
+                            ("$id", Guid.NewGuid().ToString("N")), ("$b", bookId), ("$k", GS(ie, "kind") == "in" ? "in" : "out"),
+                            ("$no", GS(ie, "no")), ("$d", GS(ie, "date")), ("$p", GS(ie, "party")),
+                            ("$a", ie.TryGetProperty("amount", out var am) && am.ValueKind == System.Text.Json.JsonValueKind.Number ? am.GetDouble() : 0),
+                            ("$t", ie.TryGetProperty("tax", out var tx) && tx.ValueKind == System.Text.Json.JsonValueKind.Number ? tx.GetDouble() : 0),
+                            ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                        ni++;
+                    }
+                if (data.TryGetProperty("locked", out var lks) && lks.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var le in lks.EnumerateArray())
+                        if (le.ValueKind == System.Text.Json.JsonValueKind.String && le.GetString() is { Length: 7 } ym2)
+                            Exec("INSERT OR IGNORE INTO periods(id,book_id,ym,locked,transfer_voucher_id,closed_by,closed_at,version,updated_at,updated_by) VALUES($id,$b,$y,1,'',$by,$now,$ver,$now,$by)",
+                                ("$id", bookId + "|" + ym2), ("$b", bookId), ("$y", ym2), ("$by", u["username"]), ("$now", Now()), ("$ver", NextSeq()));
+            }
+            Log((string)u["username"]!, "导入账套", $"账套{nb} 科目{ns} 凭证{nv} 发票{ni} 跳过{skipped}");
+            return Results.Json(new { ok = true, books = nb, subjects = ns, vouchers = nv, invoices = ni, skipped });
+        }
+        finally { writeLock.Release(); }
+    }
+});
+// ---------- v0.3.4: 聊天与文件传送 ----------
+var chatDir = Path.Combine(dataDir, "chat-files");
+Directory.CreateDirectory(chatDir);
+app.MapPost("/api/chat/send", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "chat", "add")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var text = b.GetValueOrDefault("text", "").Trim();
+    if (text == "") return Results.Json(new { ok = false, err = "消息不能为空" });
+    if (text.Length > 2000) text = text[..2000];
+    Exec("INSERT INTO chat_messages(id,sender,sender_name,text,created) VALUES($id,$s,$n,$t,$c)",
+        ("$id", Guid.NewGuid().ToString("N")), ("$s", u["username"]), ("$n", u["name"]), ("$t", text), ("$c", Now()));
+    return Results.Json(new { ok = true });
+});
+app.MapGet("/api/chat/list", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "chat", "view")) return Results.Json(Deny());
+    var since = req.Query["since"].FirstOrDefault() ?? "";
+    var msgs = Query("SELECT sender, sender_name, text, created FROM chat_messages WHERE created>$s ORDER BY created LIMIT 200", ("$s", since));
+    var files = Query("SELECT id, sender, sender_name, name, size, created FROM chat_files ORDER BY created DESC LIMIT 100");
+    return Results.Json(new { ok = true, messages = msgs, files });
+});
+app.MapPost("/api/chat/upload", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "chat", "add")) return Results.Json(Deny());
+    string name = Uri.UnescapeDataString(req.Headers["X-File-Name"].FirstOrDefault() ?? "file");
+    name = Path.GetFileName(name);
+    if (req.ContentLength > 50 * 1024 * 1024) return Results.Json(new { ok = false, err = "文件超过 50MB 上限" });
+    var id = Guid.NewGuid().ToString("N");
+    var stored = id + ".bin";
+    await using (var fs = File.Create(Path.Combine(chatDir, stored))) await req.Body.CopyToAsync(fs);
+    long size = new FileInfo(Path.Combine(chatDir, stored)).Length;
+    if (size > 50 * 1024 * 1024) { File.Delete(Path.Combine(chatDir, stored)); return Results.Json(new { ok = false, err = "文件超过 50MB 上限" }); }
+    Exec("INSERT INTO chat_files(id,sender,sender_name,name,size,stored,created) VALUES($id,$s,$n,$name,$size,$st,$c)",
+        ("$id", id), ("$s", u["username"]), ("$n", u["name"]), ("$name", name), ("$size", size), ("$st", stored), ("$c", Now()));
+    Log((string)u["username"]!, "传送文件", name);
+    return Results.Json(new { ok = true, id, name, size });
+});
+app.MapGet("/api/chat/file", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "chat", "view")) return Results.Json(Deny());
+    var id = req.Query["id"].FirstOrDefault() ?? "";
+    var f = Query("SELECT name, stored FROM chat_files WHERE id=$id", ("$id", id));
+    if (f.Count == 0) return Results.Json(new { ok = false, err = "文件不存在" });
+    var path = Path.Combine(chatDir, (string)f[0]["stored"]!);
+    if (!File.Exists(path)) return Results.Json(new { ok = false, err = "文件已丢失" });
+    return Results.File(File.ReadAllBytes(path), "application/octet-stream", (string)f[0]["name"]!);
+});
+
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
 Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
@@ -365,4 +689,5 @@ record PushBody(List<Change>? Changes);
 record RolePermsBody(string RoleId, string RoleName, List<PermItem>? Perms);
 record PermItem(string Module, string Action);
 record AssignBody(string BookId, List<string>? UserIds);
+record UserPermsBody(string UserId, List<PermItem>? Perms);
 record Change(string Table, Dictionary<string, string> Fields, bool Deleted, List<Dictionary<string, string>>? Lines);
