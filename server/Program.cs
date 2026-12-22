@@ -95,6 +95,9 @@ if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='aux_catego
 foreach (var col in new[] { "aux_category", "aux_item_id", "aux_item_name" })
     if (Query($"SELECT name FROM pragma_table_info('voucher_lines') WHERE name='{col}'").Count == 0)
         Exec($"ALTER TABLE voucher_lines ADD COLUMN {col} TEXT DEFAULT ''");
+// 数据接口：银行流水对方户名列（旧库自动补列）
+if (Query("SELECT name FROM pragma_table_info('bank_statements') WHERE name='partner_name'").Count == 0)
+    Exec("ALTER TABLE bank_statements ADD COLUMN partner_name TEXT DEFAULT ''");
 foreach (var m in new[] { "assets", "cashier", "aux" })
     foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
         Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
@@ -216,7 +219,7 @@ object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 hecunzhen 或 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.6" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.7" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -537,7 +540,7 @@ app.MapGet("/api/users/export", (HttpRequest req) =>
     var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
     foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
     Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
-    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.6", users });
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.7", users });
 });
 app.MapPost("/api/users/import", async (HttpRequest req) =>
 {
@@ -869,8 +872,8 @@ app.MapPost("/api/cashier/import", async (HttpRequest req) =>
         int n = 0;
         foreach (var r in b.Rows)
         {
-            Exec("INSERT INTO bank_statements(id,book_id,subject_code,entry_date,summary,income,expense,balance,matched,matched_line_id,source,version,updated_at,updated_by,deleted) VALUES($id,$b,$s,$d,$sum,$inc,$exp,$bal,0,'','导入',$ver,$t,$by,0)",
-                ("$id", Guid.NewGuid().ToString("N")), ("$b", b.BookId), ("$s", b.SubjectCode), ("$d", r.Date), ("$sum", r.Summary),
+            Exec("INSERT INTO bank_statements(id,book_id,subject_code,entry_date,summary,income,expense,balance,matched,matched_line_id,source,partner_name,version,updated_at,updated_by,deleted) VALUES($id,$b,$s,$d,$sum,$inc,$exp,$bal,0,'','导入',$pn,$ver,$t,$by,0)",
+                ("$id", Guid.NewGuid().ToString("N")), ("$b", b.BookId), ("$s", b.SubjectCode), ("$d", r.Date), ("$sum", r.Summary), ("$pn", r.Partner ?? ""),
                 ("$inc", r.Income), ("$exp", r.Expense), ("$bal", r.Balance), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
             n++;
         }
@@ -939,6 +942,165 @@ app.MapGet("/api/aux/balance", (HttpRequest req) =>
     return Results.Json(new { ok = true, rows });
 });
 
+// ---------- 数据接口：Excel 批量导入凭证 / 电子发票导入 / 流水生成凭证（服务器权威校验落库） ----------
+app.MapPost("/api/import/vouchers", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "vouchers", "add") && !Can(u, "vouchers", "edit")) return Results.Json(Deny());
+    if (await req.ReadFromJsonAsync<ImportVouchersBody>() is not { } b || b.BookId == "" || b.Rows == null || b.Rows.Count == 0)
+        return Results.Json(new { ok = false, err = "无凭证数据" });
+    if (b.Audited && !Can(u, "vouchers", "audit")) return Results.Json(new { ok = false, err = "无审核权限，不能以已审核状态导入（请选草稿）" });
+    await writeLock.WaitAsync();
+    try
+    {
+        var errors = new List<string>();
+        var subjects = Query("SELECT code, name, COALESCE(aux_category,'') AS ac FROM subjects WHERE book_id=$b AND deleted=0", ("$b", b.BookId))
+            .ToDictionary(r => (string)r["code"]!, r => r);
+        if (subjects.Count == 0) return Results.Json(new { ok = false, err = "账套不存在或无科目" });
+        var groups = new Dictionary<string, List<ImportVoucherRow>>();
+        foreach (var r in b.Rows)
+        {
+            string key = r.No.Trim() != "" ? $"{r.Date}|{r.Word}|{r.No.Trim()}" : $"{r.Date}|{r.Word}|{r.Summary}";
+            if (!groups.TryGetValue(key, out var g)) groups[key] = g = new();
+            g.Add(r);
+        }
+        foreach (var r in b.Rows)
+        {
+            if (!DateTime.TryParse(r.Date, out _)) errors.Add($"第{r.Line}行：日期无效「{r.Date}」");
+            else if (PeriodLocked(b.BookId, r.Date[..7])) errors.Add($"第{r.Line}行：{r.Date[..7]} 已结账锁定");
+            if (!subjects.ContainsKey(r.Code.Trim())) errors.Add($"第{r.Line}行：科目编码「{r.Code}」不存在");
+            if (r.Debit < 0 || r.Credit < 0) errors.Add($"第{r.Line}行：借贷金额不能为负数");
+            if (r.Debit > 0 && r.Credit > 0) errors.Add($"第{r.Line}行：借方贷方不能同时有金额");
+            if (r.Debit == 0 && r.Credit == 0) errors.Add($"第{r.Line}行：借贷金额均为 0");
+        }
+        foreach (var (key, g) in groups)
+        {
+            double dr = Math.Round(g.Sum(x => x.Debit), 2), cr = Math.Round(g.Sum(x => x.Credit), 2);
+            if (Math.Abs(dr - cr) >= 0.005)
+                errors.Add($"凭证「{g[0].Date} {g[0].Summary}」借贷不平：借 {dr:0.00} ≠ 贷 {cr:0.00}（第{string.Join("、", g.Select(x => x.Line))}行）");
+            if (g.Count < 2) errors.Add($"凭证「{g[0].Date} {g[0].Summary}」只有 1 行分录");
+        }
+        if (errors.Count > 0)
+            return Results.Json(new { ok = false, err = "校验未通过，未导入任何凭证", errors });
+        int nv = 0, nl = 0;
+        var seqByYm = new Dictionary<string, int>();
+        foreach (var (key, g) in groups.OrderBy(kv => kv.Value[0].Date))
+        {
+            var first = g[0]; string ym = first.Date[..7];
+            string word = first.Word.Trim() == "" ? "记" : first.Word.Trim();
+            string vno;
+            if (first.No.Trim() != "") vno = word + "-" + first.No.Trim();
+            else
+            {
+                if (!seqByYm.TryGetValue(ym, out int seq))
+                    seq = (int)(long)Query("SELECT COUNT(*) AS c FROM vouchers WHERE book_id=$b AND ym=$y AND deleted=0", ("$b", b.BookId), ("$y", ym))[0]["c"]!;
+                seqByYm[ym] = ++seq;
+                vno = word + "-" + seq;
+            }
+            string vid = Guid.NewGuid().ToString("N");
+            Exec("INSERT INTO vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,updated_at,updated_by,deleted) VALUES($id,$b,$ym,$vno,$d,$s,$st,$m,$ck,$ver,$now,$by,0)",
+                ("$id", vid), ("$b", b.BookId), ("$ym", ym), ("$vno", vno), ("$d", first.Date), ("$s", first.Summary),
+                ("$st", b.Audited ? "audited" : "draft"), ("$m", u["username"]), ("$ck", b.Audited ? u["username"] : ""),
+                ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+            nv++;
+            foreach (var r in g)
+            {
+                var subj = subjects[r.Code.Trim()];
+                string auxCat = r.Aux.Trim() == "" ? "" : (string?)subj["ac"] ?? "";
+                if (r.Aux.Trim() != "" && auxCat == "") auxCat = "部门";
+                var auxItem = r.Aux.Trim() == "" ? null : Query("SELECT id FROM aux_items WHERE book_id=$b AND category=$c AND name=$n AND deleted=0", ("$b", b.BookId), ("$c", auxCat), ("$n", r.Aux.Trim()));
+                Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$dr,$cr,$s,$ac,$ai,$an)",
+                    ("$id", Guid.NewGuid().ToString("N")), ("$v", vid), ("$c", r.Code.Trim()), ("$n", subj["name"]),
+                    ("$dr", Math.Round(r.Debit, 2)), ("$cr", Math.Round(r.Credit, 2)), ("$s", r.Summary),
+                    ("$ac", auxCat), ("$ai", auxItem is { Count: > 0 } ? auxItem[0]["id"] : ""), ("$an", r.Aux.Trim()));
+                nl++;
+            }
+        }
+        Log((string)u["username"]!, "Excel批量导入凭证", $"{nv} 张 {nl} 行（{(b.Audited ? "已审核" : "草稿")}）");
+        return Results.Json(new { ok = true, vouchers = nv, lines = nl });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/import/invoices", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "invoices", "add") && !Can(u, "invoices", "edit")) return Results.Json(Deny());
+    if (await req.ReadFromJsonAsync<ImportInvoicesBody>() is not { } b || b.BookId == "" || b.Rows == null || b.Rows.Count == 0)
+        return Results.Json(new { ok = false, err = "无发票数据" });
+    await writeLock.WaitAsync();
+    try
+    {
+        var book = Query("SELECT company FROM books WHERE id=$b AND deleted=0", ("$b", b.BookId));
+        if (book.Count == 0) return Results.Json(new { ok = false, err = "账套不存在" });
+        string company = (string?)book[0]["company"] ?? "";
+        int imported = 0; var skipped = new List<string>(); var errors = new List<string>();
+        foreach (var r in b.Rows)
+        {
+            if (r.No.Trim() == "") { errors.Add($"「{r.Source}」未识别到发票号码，已跳过"); continue; }
+            if (Query("SELECT id FROM invoices WHERE book_id=$b AND inv_no=$no AND deleted=0", ("$b", b.BookId), ("$no", r.No.Trim())).Count > 0)
+            { skipped.Add(r.No.Trim()); continue; }
+            string kind = company != "" && r.Buyer.Contains(company) ? "in" : company != "" && r.Seller.Contains(company) ? "out" : b.KindDefault == "out" ? "out" : "in";
+            string partner = kind == "in" ? r.Seller : r.Buyer;
+            double amount = r.Amount > 0 ? r.Amount : Math.Round(r.Total - r.Tax, 2);
+            Exec("INSERT INTO invoices(id,book_id,kind,inv_no,inv_date,partner_name,amount,tax,voucher_id,version,updated_at,updated_by,deleted) VALUES($id,$b,$k,$no,$d,$p,$a,$t,'',$ver,$now,$by,0)",
+                ("$id", Guid.NewGuid().ToString("N")), ("$b", b.BookId), ("$k", kind), ("$no", r.No.Trim()),
+                ("$d", r.Date), ("$p", partner), ("$a", Math.Round(amount, 2)), ("$t", Math.Round(r.Tax, 2)),
+                ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+            imported++;
+        }
+        Log((string)u["username"]!, "导入电子发票", $"导入{imported} 重复跳过{skipped.Count} 失败{errors.Count}");
+        return Results.Json(new { ok = true, imported, skipped, errors });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/cashier/gen-vouchers", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "cashier", "edit") && !Can(u, "vouchers", "add")) return Results.Json(Deny());
+    if (await req.ReadFromJsonAsync<GenVouchersBody>() is not { } b || b.BookId == "" || b.Rules == null || b.Rules.Count == 0)
+        return Results.Json(new { ok = false, err = "请先设置生成规则（关键词=科目编码）" });
+    if (b.Audited && !Can(u, "vouchers", "audit")) return Results.Json(new { ok = false, err = "无审核权限，不能生成已审核凭证（请选草稿）" });
+    await writeLock.WaitAsync();
+    try
+    {
+        if (PeriodLocked(b.BookId, b.Ym)) return Results.Json(new { ok = false, err = $"{b.Ym} 已结账锁定，不能生成凭证" });
+        var subjects = Query("SELECT code, name FROM subjects WHERE book_id=$b AND deleted=0", ("$b", b.BookId))
+            .ToDictionary(r => (string)r["code"]!, r => (string?)r["name"] ?? "");
+        if (!subjects.ContainsKey(b.SubjectCode)) return Results.Json(new { ok = false, err = $"日记账科目 {b.SubjectCode} 不存在" });
+        var badRules = b.Rules.Where(r => !subjects.ContainsKey(r.Code.Trim())).Select(r => $"{r.Keyword}={r.Code}").ToList();
+        if (badRules.Count > 0) return Results.Json(new { ok = false, err = "规则科目不存在：" + string.Join("、", badRules) });
+        var stmts = Query("SELECT * FROM bank_statements WHERE deleted=0 AND book_id=$b AND subject_code=$s AND matched=0 AND substr(entry_date,1,7)=$y ORDER BY entry_date",
+            ("$b", b.BookId), ("$s", b.SubjectCode), ("$y", b.Ym));
+        int created = 0; var skipped = new List<string>();
+        int seq = (int)(long)Query("SELECT COUNT(*) AS c FROM vouchers WHERE book_id=$b AND ym=$y AND deleted=0", ("$b", b.BookId), ("$y", b.Ym))[0]["c"]!;
+        foreach (var st in stmts)
+        {
+            string summary = (string?)st["summary"] ?? "", partner = (string?)st["partner_name"] ?? "";
+            double inc = Math.Round(D(st["income"]), 2), exp = Math.Round(D(st["expense"]), 2);
+            var rule = b.Rules.FirstOrDefault(r => r.Keyword.Trim() != "" &&
+                (summary.Contains(r.Keyword.Trim(), StringComparison.OrdinalIgnoreCase) || partner.Contains(r.Keyword.Trim(), StringComparison.OrdinalIgnoreCase)));
+            if (rule == null || (inc == 0 && exp == 0)) { skipped.Add($"{st["entry_date"]} {summary}"); continue; }
+            string vid = Guid.NewGuid().ToString("N");
+            string bankLineId = Guid.NewGuid().ToString("N");
+            Exec("INSERT INTO vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,updated_at,updated_by,deleted) VALUES($id,$b,$ym,$vno,$d,$s,$st,$m,$ck,$ver,$now,$by,0)",
+                ("$id", vid), ("$b", b.BookId), ("$ym", b.Ym), ("$vno", "记-" + (++seq)), ("$d", st["entry_date"]),
+                ("$s", summary == "" ? partner : summary), ("$st", b.Audited ? "audited" : "draft"), ("$m", u["username"]),
+                ("$ck", b.Audited ? u["username"] : ""), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+            void Line(string id, string code, double dr, double cr) =>
+                Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$dr,$cr,$s,'','','')",
+                    ("$id", id), ("$v", vid), ("$c", code), ("$n", subjects[code]), ("$dr", dr), ("$cr", cr), ("$s", summary));
+            if (inc > 0) { Line(bankLineId, b.SubjectCode, inc, 0); Line(Guid.NewGuid().ToString("N"), rule.Code.Trim(), 0, inc); }
+            else { Line(Guid.NewGuid().ToString("N"), rule.Code.Trim(), exp, 0); Line(bankLineId, b.SubjectCode, 0, exp); }
+            Exec("UPDATE bank_statements SET matched=1, matched_line_id=$l, version=$ver, updated_at=$t, updated_by=$by WHERE id=$id",
+                ("$l", bankLineId), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]), ("$id", st["id"]));
+            created++;
+        }
+        Log((string)u["username"]!, "流水生成凭证", $"{b.Ym} 生成{created} 跳过{skipped.Count}");
+        return Results.Json(new { ok = true, created, skipped });
+    }
+    finally { writeLock.Release(); }
+});
+
 
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
@@ -957,4 +1119,10 @@ record AssignBody(string BookId, List<string>? UserIds);
 record UserPermsBody(string UserId, List<PermItem>? Perms);
 record Change(string Table, Dictionary<string, string> Fields, bool Deleted, List<Dictionary<string, string>>? Lines);
 record CashierImportBody(string BookId, string SubjectCode, List<CashierRow>? Rows);
-record CashierRow(string Date, string Summary, double Income, double Expense, double Balance);
+record CashierRow(string Date, string Summary, double Income, double Expense, double Balance, string? Partner = null);
+record ImportVouchersBody(string BookId, bool Audited, List<ImportVoucherRow>? Rows);
+record ImportVoucherRow(int Line, string Date, string Word, string No, string Summary, string Code, double Debit, double Credit, string Aux);
+record ImportInvoicesBody(string BookId, string KindDefault, List<ImportInvoiceRow>? Rows);
+record ImportInvoiceRow(string No, string Date, string Seller, string Buyer, double Amount, double Tax, double Total, string Source);
+record GenVouchersBody(string BookId, string SubjectCode, string Ym, bool Audited, List<GenRule>? Rules);
+record GenRule(string Keyword, string Code);
