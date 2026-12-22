@@ -115,35 +115,50 @@ long NextSeq()
     Exec("UPDATE meta SET v=v+1 WHERE k='seq'");
     return (long)Query("SELECT v FROM meta WHERE k='seq'")[0]["v"]!;
 }
-// 初始管理员 hecunzhen（与 HTML 版管理员一致，Han 指定）：全新库种子此账号；
-// 旧库（v0.3.2/v0.3.3）启动迁移时若该账号不存在自动补建为管理员，已存在则不动其密码。
-if (Query("SELECT id FROM users WHERE username='hecunzhen'").Count == 0)
+// 初始管理员密码（Han 指定）：hecunzhen 与 HTML 版管理员相同；admin 为 admin123。
+// 一键重置（设置页按钮 / --reset-admin）恢复为这两个初始密码；平时改密码后保留，服务器启动不再自动重置。
+const string HecunzhenInitPw = "nanbate1";
+const string AdminInitPw = "admin123";
+void EnsureAdmin(string username, string id, string initPw, bool resetPw, string by)
 {
-    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by) VALUES('u-hecunzhen','hecunzhen','管理员',$h,'role-admin',1,$ver,$t,'system')",
-        ("$h", Hash("nanbate1")), ("$ver", NextSeq()), ("$t", Now()));
-    Log("system", "seed-admin", "初始管理员 hecunzhen 已创建");
-}
-// 原 admin 管理员保留不删（Han 指定）：确保账号存在（不存在则创建为管理员），
-// 并将密码重置为 admin123（哈希存储）；同时确保管理员角色、启用、未删除。
-{
-    var adm = Query("SELECT id, pass_hash FROM users WHERE username='admin'");
-    var admHash = Hash("admin123");
-    if (adm.Count == 0)
+    var rows = Query("SELECT id FROM users WHERE username=$u", ("$u", username));
+    if (rows.Count == 0)
     {
-        Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by,deleted) VALUES('u-admin','admin','管理员',$h,'role-admin',1,$ver,$t,'system',0)",
-            ("$h", admHash), ("$ver", NextSeq()), ("$t", Now()));
-        Log("system", "seed-admin", "管理员 admin 已创建（初始密码 admin123）");
+        Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by,deleted) VALUES($id,$u,'管理员',$h,'role-admin',1,$ver,$t,$by,0)",
+            ("$id", id), ("$u", username), ("$h", Hash(initPw)), ("$ver", NextSeq()), ("$t", Now()), ("$by", by));
+        Log(by, "seed-admin", $"管理员 {username} 已创建（初始密码）");
     }
-    else if ((string?)adm[0]["pass_hash"] != admHash)
+    else if (resetPw)
     {
-        Exec("UPDATE users SET pass_hash=$h, role_id='role-admin', enabled=1, deleted=0, version=$ver, updated_at=$t, updated_by='system' WHERE username='admin'",
-            ("$h", admHash), ("$ver", NextSeq()), ("$t", Now()));
-        Log("system", "reset-admin", "管理员 admin 密码已重置为初始密码");
+        Exec("UPDATE users SET pass_hash=$h, role_id='role-admin', enabled=1, deleted=0, version=$ver, updated_at=$t, updated_by=$by WHERE username=$u",
+            ("$h", Hash(initPw)), ("$ver", NextSeq()), ("$t", Now()), ("$by", by), ("$u", username));
+        Exec("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username=$u)", ("$u", username));
     }
     else
     {
-        Exec("UPDATE users SET role_id='role-admin', enabled=1, deleted=0 WHERE username='admin' AND (role_id<>'role-admin' OR enabled<>1 OR deleted<>0)");
+        // 仅确保管理员角色/启用/未删除，不动密码（改后保留）
+        Exec("UPDATE users SET role_id='role-admin', enabled=1, deleted=0, version=$ver, updated_at=$t, updated_by=$by WHERE username=$u AND (role_id<>'role-admin' OR enabled<>1 OR deleted<>0)",
+            ("$ver", NextSeq()), ("$t", Now()), ("$by", by), ("$u", username));
     }
+}
+void ResetAdminPasswords(string by)
+{
+    EnsureAdmin("hecunzhen", "u-hecunzhen", HecunzhenInitPw, true, by);
+    EnsureAdmin("admin", "u-admin", AdminInitPw, true, by);
+    Log(by, "reset-admin-password", "一键重置管理员密码：hecunzhen 与 admin 已恢复初始密码");
+}
+
+// 初始管理员 hecunzhen（与 HTML 版管理员一致，Han 指定）：全新库种子此账号；
+// 旧库（v0.3.2/v0.3.3）启动迁移时若该账号不存在自动补建为管理员，已存在则不动其密码。
+EnsureAdmin("hecunzhen", "u-hecunzhen", HecunzhenInitPw, false, "system");
+// 原 admin 管理员保留不删（Han 指定）：确保账号存在（不存在则以初始密码 admin123 创建）；
+// 已存在则不动密码——改密码后保留，服务器启动不再自动重置（重置走一键按钮/--reset-admin）。
+EnsureAdmin("admin", "u-admin", AdminInitPw, false, "system");
+// 本机兜底：忘了管理员密码登不进去时，在服务器电脑以 --reset-admin 启动一次即重置两个管理员为初始密码。
+if (args.Contains("--reset-admin"))
+{
+    ResetAdminPasswords("console");
+    Console.WriteLine("已一键重置管理员密码：hecunzhen 与 admin 已恢复初始密码，请登录后立即修改密码。");
 }
 // 默认员工角色：新建员工默认归入此角色，保证员工能记账同步（管理员可在权限接口细化）
 if (Query("SELECT id FROM roles WHERE id='role-employee'").Count == 0)
@@ -349,6 +364,18 @@ app.MapPost("/api/users/password", async (HttpRequest req) =>
         Exec("UPDATE users SET pass_hash=$h, version=$ver, updated_at=$t WHERE id=$id", ("$h", Hash(b.GetValueOrDefault("password", ""))), ("$ver", NextSeq()), ("$t", Now()), ("$id", target));
         Log((string)u["username"]!, "修改密码", target);
         return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/admin/reset-password", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if ((string?)u["role_id"] != "role-admin") return Results.Json(new { ok = false, err = "仅管理员可一键重置管理员密码" });
+    await writeLock.WaitAsync();
+    try
+    {
+        ResetAdminPasswords((string)u["username"]!);
+        return Results.Json(new { ok = true, note = "hecunzhen 与 admin 已恢复初始密码，请立即修改密码" });
     }
     finally { writeLock.Release(); }
 });
@@ -707,6 +734,7 @@ Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
 Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
 Console.WriteLine("初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请修改密码");
+Console.WriteLine("忘了管理员密码：关掉服务器后以参数 --reset-admin 重新启动一次（或双击安装目录「重置管理员密码.bat」），两个管理员恢复初始密码。");
 Console.WriteLine("关闭此窗口即停止服务器。");
 
 Console.WriteLine("==================================================");
