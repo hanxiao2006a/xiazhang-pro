@@ -293,6 +293,10 @@ public partial class MainWindow : Window
         SettingsServer.Text = $"服务器地址：{_server}（登录页可改）";
         long pending = (long)(QueryLocal("SELECT COUNT(*) AS c FROM outbox")[0]["c"] ?? 0L);
         SettingsSync.Text = $"本地待同步变更 {pending} 条。{SyncText.Text}";
+        ResetAdminBtn.IsEnabled = _isAdmin;
+        ResetAdminHint.Text = _isAdmin
+            ? "把两个管理员账号（hecunzhen、admin）一键恢复为初始密码。重置后请立即在上方「修改密码」改成新密码。"
+            : "把两个管理员账号（hecunzhen、admin）一键恢复为初始密码。仅管理员可用，当前是员工账号，已禁用。";
         RefreshCacheBackupUi();
     }
     static string Money(object? v) => Convert.ToDouble(v ?? 0).ToString("#,##0.00");
@@ -835,6 +839,29 @@ public partial class MainWindow : Window
             if (r.IsSuccessStatusCode) await SyncAsync();
         }
         catch (Exception ex) { CpMsg.Text = "修改失败：" + ex.Message; }
+    }
+    async void OnResetAdminPass(object sender, RoutedEventArgs e)
+    {
+        if (!_isAdmin) { ResetAdminMsg.Text = "仅管理员可一键重置管理员密码。"; return; }
+        if (string.IsNullOrEmpty(_token)) { ResetAdminMsg.Text = "一键重置需联网登录服务器。"; return; }
+        var confirm = MessageBox.Show("确定一键重置管理员密码吗？\n\n两个管理员账号 hecunzhen 和 admin 的密码都将恢复为初始密码（admin 恢复为 admin123，hecunzhen 恢复为与 HTML 版管理员相同的初始密码），当前登录状态可能失效。\n\n重置后请立即修改密码。",
+            "一键重置管理员密码", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.OK) return;
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/admin/reset-password")
+            { Content = JsonContent.Create(new { }) };
+            req.Headers.Add("X-Token", _token);
+            var r = await _http.SendAsync(req);
+            var text = await r.Content.ReadAsStringAsync();
+            var ok = false; string err = "";
+            try { var d = JsonDocument.Parse(text).RootElement; ok = d.TryGetProperty("ok", out var o) && o.GetBoolean(); if (d.TryGetProperty("err", out var er)) err = er.GetString() ?? ""; } catch { }
+            ResetAdminMsg.Text = ok
+                ? "重置成功：hecunzhen 与 admin 已恢复初始密码，请立即在上方「修改密码」改成新密码。"
+                : "重置失败：" + (err != "" ? err : "服务器拒绝（请确认以管理员账号联网登录）。");
+            if (ok) { MessageBox.Show("管理员密码已重置为初始密码。\n请立即修改密码，避免他人用初始密码登录。", "一键重置管理员密码"); await SyncAsync(); }
+        }
+        catch (Exception ex) { ResetAdminMsg.Text = "重置失败：" + ex.Message; }
     }
     // 主题（照 HTML THEMES 5 种）
     static readonly Dictionary<string, (string, string, string, string, string)> Themes = new()
