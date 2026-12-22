@@ -3,7 +3,7 @@
 ; 再下载中文语言文件 ChineseSimplified.isl 到 Inno Setup 的 Languages 目录，最后 ISCC 编译本脚本。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.3.3"
+#define MyAppVersion "0.3.4"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
