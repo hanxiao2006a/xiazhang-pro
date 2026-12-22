@@ -29,6 +29,7 @@
 服务器数据（主库）：服务器文件夹下的 xiazhang-pro-data\xiazhang-pro.db（安装版在 安装目录\服务器\xiazhang-pro-data）。
 客户端本地库：客户端文件夹下的 xiazhang-pro-local.db。
 服务器备份在 xiazhang-pro-data 生成 backup-*.db；恢复快照后重启服务器自动接管（旧库另存 pre-restore-*.db）。
+缓存数据备份：客户端登录后会弹窗提示设置备份文件夹（可跳过：选「已设置，跳过」永久不再提示，「本次跳过」下次登录再提示；之后也可在「设置 → 缓存数据备份」里设置）。建议选网盘同步文件夹，设置后每次同步完成自动备份一份本机缓存数据（xiazhang-cache-日期时间.db，保留最近 10 份），随网盘自动同步到云端。
 建议定期把 xiazhang-pro-data 文件夹拷一份到 U 盘或网盘。
 
 
