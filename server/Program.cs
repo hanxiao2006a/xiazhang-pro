@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS expense_lines(id TEXT PRIMARY KEY, book_id TEXT, clai
 CREATE TABLE IF NOT EXISTS approval_flows(id TEXT PRIMARY KEY, book_id TEXT DEFAULT '', biz_type TEXT, name TEXT DEFAULT '', steps_json TEXT DEFAULT '[]', enabled INTEGER DEFAULT 1, maker TEXT DEFAULT '', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS approval_instances(id TEXT PRIMARY KEY, book_id TEXT, biz_type TEXT, biz_id TEXT, title TEXT DEFAULT '', amount REAL DEFAULT 0, submitter TEXT DEFAULT '', status TEXT DEFAULT 'pending', current_step INTEGER DEFAULT 0, steps_json TEXT DEFAULT '[]', reject_reason TEXT DEFAULT '', submitted_at TEXT DEFAULT '', finished_at TEXT DEFAULT '', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS approval_records(id TEXT PRIMARY KEY, book_id TEXT, instance_id TEXT, biz_type TEXT, biz_id TEXT, step_index INTEGER DEFAULT 0, step_label TEXT DEFAULT '', approver TEXT DEFAULT '', action TEXT, comment TEXT DEFAULT '', acted_at TEXT DEFAULT '', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+
+CREATE TABLE IF NOT EXISTS device_bindings(id TEXT PRIMARY KEY, device_code TEXT UNIQUE, device_name TEXT DEFAULT '', user_id TEXT, username TEXT, bound_by TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS qr_login_requests(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, poll_hash TEXT, device_id TEXT, user_id TEXT, username TEXT, status TEXT DEFAULT 'pending', created_at TEXT, expires_at TEXT, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', session_token TEXT DEFAULT '');
 """);
 // v0.3.6 三大板块迁移：科目挂辅助类别、凭证分录辅助项（旧库自动补列，旧凭证辅助为空兼容）
 if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='aux_category'").Count == 0)
@@ -350,7 +353,7 @@ double R2(double v) => Math.Round(v, 2);
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.1", port = serverPort }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.2", port = serverPort }));
 
 // ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
 bool IsLoopback(HttpRequest req)
@@ -441,6 +444,206 @@ app.MapPost("/api/login", async (HttpRequest req) =>
     return Results.Json(new { ok = true, token = tok, user = new { id = u[0]["id"], username = u[0]["username"], name = u[0]["name"], role_id = u[0]["role_id"] }, perms });
 });
 app.MapPost("/api/logout", (HttpRequest req) => { Exec("DELETE FROM sessions WHERE token=$t", ("$t", req.Headers["X-Token"].FirstOrDefault() ?? "")); return Results.Json(new { ok = true }); });
+
+// ---------- v0.4.2 扫码授权登录：10 台电脑各绑一个员工，管理员扫码批准 ----------
+// 安全：设备绑定码仅管理员可见/发放；登录令牌一次性、2 分钟过期、绑定员工与设备；
+// 令牌与轮询密钥只存哈希；仅管理员可批准/拒绝；批准后会话只下发一次；全程审计日志。
+string QrHash(string v) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("xzqr$" + v))).ToLowerInvariant();
+string QrRand(int bytes) => Convert.ToHexString(RandomNumberGenerator.GetBytes(bytes)).ToLowerInvariant();
+bool IsAdmin(Dictionary<string, object?> u) => (string?)u["role_id"] == "role-admin";
+Dictionary<string, object?>? QrByToken(string token) =>
+    string.IsNullOrWhiteSpace(token) ? null :
+    Query("SELECT * FROM qr_login_requests WHERE token_hash=$h", ("$h", QrHash(token.Trim()))).FirstOrDefault();
+bool QrExpired(Dictionary<string, object?> r) => DateTime.Parse((string)r["expires_at"]!) < DateTime.UtcNow;
+object QrInfo(Dictionary<string, object?> r)
+{
+    var dev = Query("SELECT device_name FROM device_bindings WHERE id=$id", ("$id", r["device_id"])).FirstOrDefault();
+    var usr = Query("SELECT name FROM users WHERE id=$id", ("$id", r["user_id"])).FirstOrDefault();
+    return new { ok = true, username = r["username"], name = usr?["name"], device_name = dev?["device_name"],
+        status = (string)r["status"]! == "pending" && QrExpired(r) ? "expired" : r["status"], expires_at = r["expires_at"] };
+}
+// 管理员：设备绑定列表（10 台可扩展）
+app.MapGet("/api/qr/devices", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可管理设备绑定" });
+    var rows = Query("SELECT d.id,d.device_code,d.device_name,d.username,d.bound_by,d.enabled,d.created_at,d.updated_at,usr.name AS name FROM device_bindings d LEFT JOIN users usr ON usr.id=d.user_id WHERE d.deleted=0 ORDER BY d.created_at");
+    return Results.Json(new { ok = true, devices = rows });
+});
+// 管理员：给员工生成设备绑定（返回设备绑定码，交给对应电脑首次绑定）
+app.MapPost("/api/qr/devices/bind", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可绑定设备" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var uname = b.GetValueOrDefault("username", "").Trim();
+    var dname = b.GetValueOrDefault("device_name", "").Trim();
+    if (uname == "") return Results.Json(new { ok = false, err = "请选择员工账号" });
+    var emp = Query("SELECT * FROM users WHERE lower(username)=lower($u) AND deleted=0", ("$u", uname)).FirstOrDefault();
+    if (emp == null) return Results.Json(new { ok = false, err = "员工账号不存在（请先在专业版客户端建员工）" });
+    if ((long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "该员工账号已停用" });
+    if (dname == "") dname = (string?)emp["name"] + "的电脑";
+    await writeLock.WaitAsync();
+    try
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var code = "XZ" + QrRand(8).ToUpperInvariant();
+        Exec("INSERT INTO device_bindings(id,device_code,device_name,user_id,username,bound_by,enabled,created_at,updated_at,deleted) VALUES($id,$c,$dn,$uid,$un,$by,1,$t,$t,0)",
+            ("$id", id), ("$c", code), ("$dn", dname), ("$uid", emp["id"]), ("$un", emp["username"]), ("$by", u["username"]), ("$t", Now()));
+        Log((string)u["username"]!, "设备绑定", $"{dname} 绑定员工 {emp["username"]}");
+        return Results.Json(new { ok = true, id, device_code = code, device_name = dname, username = emp["username"], name = emp["name"] });
+    }
+    finally { writeLock.Release(); }
+});
+// 管理员：解绑 / 重置设备码（旧码与待处理登录请求立即失效）
+app.MapPost("/api/qr/devices/unbind", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可解绑设备" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    await writeLock.WaitAsync();
+    try
+    {
+        var d = Query("SELECT * FROM device_bindings WHERE id=$id AND deleted=0", ("$id", b.GetValueOrDefault("id", ""))).FirstOrDefault();
+        if (d == null) return Results.Json(new { ok = false, err = "绑定不存在" });
+        Exec("UPDATE device_bindings SET deleted=1, enabled=0, updated_at=$t WHERE id=$id", ("$t", Now()), ("$id", d["id"]));
+        Exec("UPDATE qr_login_requests SET status='rejected', decided_by=$by, decided_at=$t WHERE device_id=$id AND status='pending'", ("$by", u["username"]), ("$t", Now()), ("$id", d["id"]));
+        Log((string)u["username"]!, "设备解绑", $"{d["device_name"]}（{d["username"]}）");
+        return Results.Json(new { ok = true });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/qr/devices/reset", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可重置设备码" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    await writeLock.WaitAsync();
+    try
+    {
+        var d = Query("SELECT * FROM device_bindings WHERE id=$id AND deleted=0", ("$id", b.GetValueOrDefault("id", ""))).FirstOrDefault();
+        if (d == null) return Results.Json(new { ok = false, err = "绑定不存在" });
+        var code = "XZ" + QrRand(8).ToUpperInvariant();
+        Exec("UPDATE device_bindings SET device_code=$c, updated_at=$t WHERE id=$id", ("$c", code), ("$t", Now()), ("$id", d["id"]));
+        Exec("UPDATE qr_login_requests SET status='rejected', decided_by=$by, decided_at=$t WHERE device_id=$id AND status='pending'", ("$by", u["username"]), ("$t", Now()), ("$id", d["id"]));
+        Log((string)u["username"]!, "设备码重置", $"{d["device_name"]}（{d["username"]}）");
+        return Results.Json(new { ok = true, device_code = code });
+    }
+    finally { writeLock.Release(); }
+});
+// 员工电脑首次绑定校验：设备码 + 员工账号必须与管理员绑定一致
+app.MapPost("/api/qr/device/check", async (HttpRequest req) =>
+{
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var d = Query("SELECT * FROM device_bindings WHERE device_code=$c AND deleted=0 AND enabled=1", ("$c", b.GetValueOrDefault("device_code", "").Trim().ToUpperInvariant())).FirstOrDefault();
+    if (d == null) return Results.Json(new { ok = false, err = "设备绑定码不正确或已解绑，请联系管理员" });
+    var uname = b.GetValueOrDefault("username", "").Trim();
+    if (uname != "" && !string.Equals(uname, (string?)d["username"], StringComparison.OrdinalIgnoreCase))
+        return Results.Json(new { ok = false, err = "该设备码绑定的不是这个员工账号" });
+    var emp = Query("SELECT name, enabled FROM users WHERE id=$id AND deleted=0", ("$id", d["user_id"])).FirstOrDefault();
+    if (emp == null || (long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "绑定员工账号已停用" });
+    return Results.Json(new { ok = true, username = d["username"], name = emp["name"], device_name = d["device_name"] });
+});
+// 员工电脑：生成一次性登录请求（二维码内容含令牌，2 分钟过期；新请求作废旧的待处理请求）
+app.MapPost("/api/qr/request", async (HttpRequest req) =>
+{
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var d = Query("SELECT * FROM device_bindings WHERE device_code=$c AND deleted=0 AND enabled=1", ("$c", b.GetValueOrDefault("device_code", "").Trim().ToUpperInvariant())).FirstOrDefault();
+    if (d == null) return Results.Json(new { ok = false, err = "本机未绑定或已被解绑，请联系管理员重新绑定" });
+    var emp = Query("SELECT * FROM users WHERE id=$id AND deleted=0", ("$id", d["user_id"])).FirstOrDefault();
+    if (emp == null || (long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "绑定员工账号已停用" });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("UPDATE qr_login_requests SET status='expired' WHERE device_id=$id AND status='pending'", ("$id", d["id"]));
+        var id = Guid.NewGuid().ToString("N");
+        var token = QrRand(32); var pollKey = QrRand(32);
+        var exp = DateTime.UtcNow.AddMinutes(2);
+        Exec("INSERT INTO qr_login_requests(id,token_hash,poll_hash,device_id,user_id,username,status,created_at,expires_at) VALUES($id,$th,$ph,$did,$uid,$un,'pending',$t,$e)",
+            ("$id", id), ("$th", QrHash(token)), ("$ph", QrHash(pollKey)), ("$did", d["id"]), ("$uid", emp["id"]), ("$un", emp["username"]), ("$t", Now()), ("$e", exp.ToString("o")));
+        Log((string)emp["username"]!, "扫码登录请求", $"{d["device_name"]} 生成登录二维码（2分钟有效）");
+        return Results.Json(new { ok = true, request_id = id, token, poll_key = pollKey, username = emp["username"], name = emp["name"], device_name = d["device_name"], expires_at = exp.ToString("o") });
+    }
+    finally { writeLock.Release(); }
+});
+// 员工电脑轮询：批准后会话令牌只下发一次，随即请求作废
+app.MapPost("/api/qr/poll", async (HttpRequest req) =>
+{
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var r = Query("SELECT * FROM qr_login_requests WHERE id=$id", ("$id", b.GetValueOrDefault("request_id", ""))).FirstOrDefault();
+    if (r == null || (string?)r["poll_hash"] != QrHash(b.GetValueOrDefault("poll_key", "")))
+        return Results.Json(new { ok = false, err = "登录请求不存在" });
+    var status = (string)r["status"]!;
+    if (status == "pending" && QrExpired(r))
+    {
+        Exec("UPDATE qr_login_requests SET status='expired' WHERE id=$id AND status='pending'", ("$id", r["id"]));
+        Log((string)r["username"]!, "扫码登录过期", "二维码超过2分钟未获授权");
+        return Results.Json(new { ok = true, status = "expired" });
+    }
+    if (status == "approved")
+    {
+        await writeLock.WaitAsync();
+        try
+        {
+            var cur = Query("SELECT * FROM qr_login_requests WHERE id=$id", ("$id", r["id"])).FirstOrDefault();
+            if (cur == null || (string)cur["status"]! != "approved" || string.IsNullOrEmpty((string?)cur["session_token"]))
+                return Results.Json(new { ok = true, status = "used" });
+            Exec("UPDATE qr_login_requests SET status='used', session_token='' WHERE id=$id", ("$id", r["id"]));
+            var emp = Query("SELECT id,username,name,role_id FROM users WHERE id=$id", ("$id", r["user_id"])).FirstOrDefault();
+            Log((string)r["username"]!, "扫码登录成功", $"管理员 {r["decided_by"]} 已授权");
+            return Results.Json(new { ok = true, status = "approved", token = cur["session_token"], user = emp });
+        }
+        finally { writeLock.Release(); }
+    }
+    return Results.Json(new { ok = true, status });
+});
+// 管理员扫码后查看请求（不消耗令牌），确认是本人电脑再批准
+app.MapPost("/api/qr/info", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可授权扫码登录" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var r = QrByToken(b.GetValueOrDefault("token", ""));
+    if (r == null) return Results.Json(new { ok = false, err = "二维码无效" });
+    return Results.Json(QrInfo(r));
+});
+// 管理员批准/拒绝（一次性：已处理/已过期不可再批）
+app.MapPost("/api/qr/decide", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u)) return Results.Json(new { ok = false, err = "仅管理员可授权扫码登录" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var r = QrByToken(b.GetValueOrDefault("token", ""));
+    if (r == null) return Results.Json(new { ok = false, err = "二维码无效" });
+    await writeLock.WaitAsync();
+    try
+    {
+        var cur = Query("SELECT * FROM qr_login_requests WHERE id=$id", ("$id", r["id"])).FirstOrDefault()!;
+        if ((string)cur["status"]! != "pending")
+            return Results.Json(new { ok = false, err = "该二维码已处理（" + cur["status"] + "），不能重复使用" });
+        if (QrExpired(cur))
+        {
+            Exec("UPDATE qr_login_requests SET status='expired' WHERE id=$id", ("$id", cur["id"]));
+            Log((string)u["username"]!, "扫码授权过期", $"{cur["username"]} 的二维码已过期");
+            return Results.Json(new { ok = false, err = "二维码已过期（2分钟），请员工电脑重新生成" });
+        }
+        var approve = b.GetValueOrDefault("approve", "") == "true";
+        if (!approve)
+        {
+            Exec("UPDATE qr_login_requests SET status='rejected', decided_by=$by, decided_at=$t WHERE id=$id", ("$by", u["username"]), ("$t", Now()), ("$id", cur["id"]));
+            Log((string)u["username"]!, "扫码登录拒绝", $"拒绝 {cur["username"]} 的登录请求");
+            return Results.Json(new { ok = true, status = "rejected" });
+        }
+        var emp = Query("SELECT * FROM users WHERE id=$id AND deleted=0", ("$id", cur["user_id"])).FirstOrDefault();
+        if (emp == null || (long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "员工账号已停用，不能授权" });
+        var tok = Guid.NewGuid().ToString("N");
+        Exec("INSERT INTO sessions(token,user_id,expires) VALUES($t,$u,$e)", ("$t", tok), ("$u", emp["id"]), ("$e", DateTime.UtcNow.AddDays(7).ToString("o")));
+        Exec("UPDATE qr_login_requests SET status='approved', decided_by=$by, decided_at=$t, session_token=$tok WHERE id=$id", ("$by", u["username"]), ("$t", Now()), ("$tok", tok), ("$id", cur["id"]));
+        Log((string)u["username"]!, "扫码登录批准", $"授权 {cur["username"]} 登录");
+        return Results.Json(new { ok = true, status = "approved", username = cur["username"] });
+    }
+    finally { writeLock.Release(); }
+});
 
 // 通用 CRUD（带版本与软删，供同步）
 string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "voucher_templates", "report_templates", "cashflow_adjustments", "tax_adjustments", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "stock_docs", "stock_doc_lines", "stocktakes", "stocktake_lines", "stock_settings", "payroll", "payroll_settings", "payroll_employees", "budgets", "contracts", "contract_plans", "expense_claims", "expense_lines", "approval_flows", "approval_instances", "approval_records", "periods", "fixed_assets", "asset_depr", "bank_statements", "aux_items" };
