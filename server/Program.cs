@@ -219,7 +219,7 @@ object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 hecunzhen 或 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.7" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.8" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -540,7 +540,7 @@ app.MapGet("/api/users/export", (HttpRequest req) =>
     var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
     foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
     Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
-    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.7", users });
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.8", users });
 });
 app.MapPost("/api/users/import", async (HttpRequest req) =>
 {
