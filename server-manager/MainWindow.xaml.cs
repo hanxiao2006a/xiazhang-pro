@@ -10,6 +10,13 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
+// CS0104 修复：ImplicitUsings 引入 WinForms 命名空间后与 WPF 同名类型冲突，显式别名锁定 WPF 版
+using Application = System.Windows.Application;
+using Button = System.Windows.Controls.Button;
+using TextBox = System.Windows.Controls.TextBox;
+using MessageBox = System.Windows.MessageBox;
+using Clipboard = System.Windows.Clipboard;
+using Color = System.Windows.Media.Color;
 
 namespace XiazhangPro.ServerManager;
 

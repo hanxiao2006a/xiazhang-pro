@@ -2,6 +2,9 @@ using System.IO;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
+// CS0104 修复：ImplicitUsings 引入 WinForms 命名空间后与 WPF 同名类型冲突，显式别名锁定 WPF 版
+using Application = System.Windows.Application;
+using MessageBox = System.Windows.MessageBox;
 
 namespace XiazhangPro.ServerManager;
 
