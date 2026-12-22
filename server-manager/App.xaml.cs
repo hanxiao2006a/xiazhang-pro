@@ -18,7 +18,9 @@ public partial class App : Application
         // 一键添加防火墙规则时以管理员身份自重启：只做这一件事后退出
         if (e.Args.Contains("--add-firewall"))
         {
-            var (ok, msg) = MainWindow.AddFirewallRuleDirect();
+            // 必须全限定：Application.MainWindow 属性会遮蔽同名类型 MainWindow，
+            // 写 MainWindow. 会被解析成 Window 实例成员（CS1061/CS8130）
+            var (ok, msg) = XiazhangPro.ServerManager.MainWindow.AddFirewallRuleDirect();
             MessageBox.Show(ok ? "防火墙放行规则已添加：夏种财务专业版服务器。\n员工电脑现在可以连接本机服务器了。"
                                : "添加防火墙规则失败：\n" + msg + "\n\n可手动处理：Windows 安全中心 → 防火墙 → 允许应用通过防火墙，勾选 XiazhangPro.Server。",
                 "夏种财务服务器管理", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
