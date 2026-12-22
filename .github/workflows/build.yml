@@ -29,8 +29,8 @@ jobs:
           Copy-Item out/client/* "pkg/夏种财务专业版-整体版/客户端-员工电脑" -Recurse
           Copy-Item out/XiazhangPro-TrustCert.cer "pkg/夏种财务专业版-整体版/" -ErrorAction SilentlyContinue
           Copy-Item "installer/使用说明.txt" "pkg/夏种财务专业版-整体版/使用说明.txt"
-          Compress-Archive -Path "pkg/夏种财务专业版-整体版" -DestinationPath XiazhangPro-v0.3.2-AllInOne.zip
-          Get-Item XiazhangPro-v0.3.2-AllInOne.zip | Select-Object Name, Length
+          Compress-Archive -Path "pkg/夏种财务专业版-整体版" -DestinationPath XiazhangPro-v0.3.3-AllInOne.zip
+          Get-Item XiazhangPro-v0.3.3-AllInOne.zip | Select-Object Name, Length
       - name: Build Setup.exe (Inno Setup 安装向导)
         shell: pwsh
         run: |
@@ -48,22 +48,22 @@ jobs:
           if ((Get-Item $isl).Length -lt 10240) { throw "中文语言文件下载异常：$isl" }
           & $iscc "installer\xiazhang-pro.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败，退出码 $LASTEXITCODE" }
-          $setup = "dist\XiazhangPro-Setup-v0.3.2.exe"
+          $setup = "dist\XiazhangPro-Setup-v0.3.3.exe"
           if (-not (Test-Path $setup)) { throw "未生成安装包：$setup" }
           $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq "CN=XiazhangPro" } | Select-Object -First 1
           Set-AuthenticodeSignature -FilePath $setup -Certificate $cert -HashAlgorithm SHA256 | Out-Null
           Get-Item $setup | Select-Object Name, Length
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.2
-          name: 夏种财务专业版 v0.3.2 安装向导版（1-4期合并+同步修复）
+          tag_name: v0.3.3
+          name: 夏种财务专业版 v0.3.3 界面复刻版（1-4期合并+同步修复+安装向导）
           body: |
-            夏种财务专业版 v0.3.2（程序功能同 v0.3.1，新增 Setup.exe 安装向导）
+            夏种财务专业版 v0.3.3（客户端界面 1:1 复刻 HTML 版：深绿导航14项/顶栏账套下拉+年月/白色圆角卡片，徽章「专业版 v0.3.3」；功能与数据同 v0.3.2，覆盖安装保留数据）
 
-            - XiazhangPro-Setup-v0.3.2.exe：安装向导版（推荐）。默认装 C:\XiazhangPro，可选盘符；管理员电脑选「管理员电脑（服务器 + 客户端）」，员工电脑选「员工电脑（仅客户端）」；可建桌面快捷方式，服务器可开机自启。覆盖安装与卸载均保留数据。
-            - XiazhangPro-v0.3.2-AllInOne.zip：免安装解压版，适合 U 盘携带。
+            - XiazhangPro-Setup-v0.3.3.exe：安装向导版（推荐）。默认装 C:\XiazhangPro，可选盘符；管理员电脑选「管理员电脑（服务器 + 客户端）」，员工电脑选「员工电脑（仅客户端）」；可建桌面快捷方式，服务器可开机自启。覆盖安装与卸载均保留数据。
+            - XiazhangPro-v0.3.3-AllInOne.zip：免安装解压版，适合 U 盘携带。
             - 初始管理员 admin / admin123，登录后请改密码；服务器地址 http://管理员电脑IP:8866。
           fail_on_unmatched_files: true
           files: |
-            dist/XiazhangPro-Setup-v0.3.2.exe
-            XiazhangPro-v0.3.2-AllInOne.zip
+            dist/XiazhangPro-Setup-v0.3.3.exe
+            XiazhangPro-v0.3.3-AllInOne.zip
