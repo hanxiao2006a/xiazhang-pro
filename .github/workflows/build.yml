@@ -36,8 +36,8 @@ jobs:
           Copy-Item "installer/使用说明.txt" "pkg/夏种财务专业版-整体版/使用说明.txt"
           Copy-Item "installer/scripts/重置管理员密码.bat" "pkg/夏种财务专业版-整体版/重置管理员密码.bat"
           Copy-Item "installer/scripts/重置管理员密码.txt" "pkg/夏种财务专业版-整体版/重置管理员密码.txt"
-          Compress-Archive -Path "pkg/夏种财务专业版-整体版" -DestinationPath XiazhangPro-v0.4.0-AllInOne.zip
-          Get-Item XiazhangPro-v0.4.0-AllInOne.zip | Select-Object Name, Length
+          Compress-Archive -Path "pkg/夏种财务专业版-整体版" -DestinationPath XiazhangPro-v0.4.1-AllInOne.zip
+          Get-Item XiazhangPro-v0.4.1-AllInOne.zip | Select-Object Name, Length
       - name: Build Setup.exe (Inno Setup 安装向导)
         shell: pwsh
         run: |
@@ -56,24 +56,24 @@ jobs:
           if ((Get-Item $isl).Length -lt 10240) { throw "中文语言文件下载异常：$isl" }
           & $iscc "installer\xiazhang-pro.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败，退出码 $LASTEXITCODE" }
-          $setup = "dist\XiazhangPro-Setup-v0.4.0.exe"
+          $setup = "dist\XiazhangPro-Setup-v0.4.1.exe"
           if (-not (Test-Path $setup)) { throw "未生成安装包：$setup" }
           $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq "CN=XiazhangPro" } | Select-Object -First 1
           Set-AuthenticodeSignature -FilePath $setup -Certificate $cert -HashAlgorithm SHA256 | Out-Null
           Get-Item $setup | Select-Object Name, Length
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.4.0
-          name: 夏种财务专业版 v0.4.0 全功能版
+          tag_name: v0.4.1
+          name: 夏种财务专业版 v0.4.1 服务器同步版
           body: |
-            夏种财务专业版 v0.4.0 全功能版：补全常用凭证模板/凭证复制/红字冲销/批量审核记账、总账/明细账/多栏账/数量金额账/序时账、现金流量表/科目汇总表/自定义报表公式取数、增值税申报表/发票认证勾选台账、往来账龄/催款单/核销细化、库存出入库单据流/移动平均与先进先出成本核算/盘点/预警、工资条/个税累计预扣/社保公积金/银行代发、预算管理/合同管理/费用报销/多级审批流，全部真功能；含 v0.3.9 服务器图形管理界面、v0.3.8 客户端启动崩溃修复、v0.3.7 数据接口（Excel批量导入凭证/电子发票OFD/XML/PDF导入/银行流水导入）与 v0.3.6 三大板块（固定资产/出纳管理/辅助核算）。同步升级：关旧服务器→Setup覆盖安装（服务器+员工版双勾，服务器与客户端一起升到 v0.4.0）→启动服务器自动迁移补表，xiazhang-pro-data 数据保留不丢→客户端登录验证。旧客户端连新服务器兼容，但新功能需新客户端，服务器与客户端请同步升级。
+            夏种财务专业版 v0.4.1 服务器同步版：新增 HTML 版服务器同步接口（CORS+账套列表/导出+导入覆盖），HTML 版 v0.6.1 可登录服务器拉取/上传账套、保存后自动上传，数据以服务器为中心；含 v0.4.0 全功能：补全常用凭证模板/凭证复制/红字冲销/批量审核记账、总账/明细账/多栏账/数量金额账/序时账、现金流量表/科目汇总表/自定义报表公式取数、增值税申报表/发票认证勾选台账、往来账龄/催款单/核销细化、库存出入库单据流/移动平均与先进先出成本核算/盘点/预警、工资条/个税累计预扣/社保公积金/银行代发、预算管理/合同管理/费用报销/多级审批流，全部真功能；含 v0.3.9 服务器图形管理界面、v0.3.8 客户端启动崩溃修复、v0.3.7 数据接口（Excel批量导入凭证/电子发票OFD/XML/PDF导入/银行流水导入）与 v0.3.6 三大板块（固定资产/出纳管理/辅助核算）。同步升级：关旧服务器→Setup覆盖安装（服务器+员工版双勾，服务器与客户端一起升到 v0.4.1）→启动服务器自动迁移补表，xiazhang-pro-data 数据保留不丢→客户端登录验证。旧客户端连新服务器兼容，但新功能需新客户端，服务器与客户端请同步升级。
 
             - 服务器图形管理界面：勾了「服务器」的电脑桌面/开始菜单有「夏种财务服务器管理」，可启动/停止/重启服务器、看运行状态与在线用户、改端口、开机自启、防火墙一键放行、备份数据、重置管理员密码、看日志，不用再盯黑窗口；原来的启动服务器.bat 黑窗口方式照常可用，关闭管理界面不停止服务器。绿色版双击根目录「服务器管理.bat」打开。
             - 全功能补全：凭证模板/复制/冲销/批量审核记账，五种账簿分页打印，现金流量表/科目汇总/自定义报表，增值税申报/发票勾选（无法直连税务局接口，本地台账+CSV对账并明确标注），账龄催款与核销细化，库存单据流/成本核算/盘点，工资条/个税/社保公积金/银行代发，预算/合同/报销/多级审批流；所有按钮真实可用，适用自定义快捷键（右击2下设置）。
-            - XiazhangPro-Setup-v0.4.0.exe：安装向导版（推荐）。默认装 C:\XiazhangPro，可选盘符；管理员电脑「服务器」和「员工版（客户端）」两项都勾，员工电脑只勾「员工版（客户端）」，组件页弹窗说明区别点「我已知晓，跳过」；可建桌面快捷方式，服务器可开机自启。覆盖安装与卸载均保留数据。
-            - XiazhangPro-v0.4.0-AllInOne.zip：免安装解压版，适合 U 盘携带。
+            - XiazhangPro-Setup-v0.4.1.exe：安装向导版（推荐）。默认装 C:\XiazhangPro，可选盘符；管理员电脑「服务器」和「员工版（客户端）」两项都勾，员工电脑只勾「员工版（客户端）」，组件页弹窗说明区别点「我已知晓，跳过」；可建桌面快捷方式，服务器可开机自启。覆盖安装与卸载均保留数据。
+            - XiazhangPro-v0.4.1-AllInOne.zip：免安装解压版，适合 U 盘携带。
             - 初始管理员两个：hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请改密码；旧库启动自动补建 hecunzhen，admin 保留，改密码后保留不自动重置；设置页可一键重置管理员密码，忘了密码可在服务器电脑双击「重置管理员密码.bat」兜底；服务器地址 http://管理员电脑IP:8866。
           fail_on_unmatched_files: true
           files: |
-            dist/XiazhangPro-Setup-v0.4.0.exe
-            XiazhangPro-v0.4.0-AllInOne.zip
+            dist/XiazhangPro-Setup-v0.4.1.exe
+            XiazhangPro-v0.4.1-AllInOne.zip
