@@ -2,7 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              StartupUri="MainWindow.xaml">
-    <!-- v0.3.3 界面 1:1 复刻 HTML 版 v0.5.8：以下数值逐项对照其 CSS -->
+    <!-- v0.3.4 界面 1:1 复刻 HTML 版 v0.5.8：以下数值逐项对照其 CSS -->
     <Application.Resources>
         <!-- :root 变量：-side1 #06281c / -side2 #0b4d33 / -accent #22c55e / -bg1 #e8f5ee / -bg2 #f8fafc -->
         <LinearGradientBrush x:Key="NavBrush" StartPoint="0,0" EndPoint="0,1">
