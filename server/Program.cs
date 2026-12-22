@@ -3,8 +3,26 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 
 // 夏种财务专业版 服务器端：ASP.NET Core 8 + SQLite(WAL)，单一权威数据源
+// 端口配置：默认 8866；服务器管理界面可改 server.ini（与服务器程序同目录，port=端口），重启生效；--port=端口 / 环境变量 XIAZHANG_PORT 优先
+var serverBaseDir = AppContext.BaseDirectory;
+int serverPort = 8866;
+try
+{
+    var iniPath = Path.Combine(serverBaseDir, "server.ini");
+    if (File.Exists(iniPath))
+        foreach (var line in File.ReadAllLines(iniPath))
+        {
+            var t = line.Trim();
+            if (t.StartsWith("port=", StringComparison.OrdinalIgnoreCase) && int.TryParse(t.Substring(5).Trim(), out var ip) && ip >= 1 && ip <= 65535) serverPort = ip;
+        }
+    if (int.TryParse(Environment.GetEnvironmentVariable("XIAZHANG_PORT"), out var ep) && ep >= 1 && ep <= 65535) serverPort = ep;
+    foreach (var a in args)
+        if (a.StartsWith("--port=") && int.TryParse(a.Substring(7), out var ap) && ap >= 1 && ap <= 65535) serverPort = ap;
+}
+catch { /* 配置读失败用默认端口，不阻止启动 */ }
+var serverStartTime = DateTime.Now;
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls("http://0.0.0.0:8866");
+builder.WebHost.UseUrls($"http://0.0.0.0:{serverPort}");
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 60 * 1024 * 1024); // 聊天文件上传上限 50MB + 余量
 var app = builder.Build();
 
@@ -120,7 +138,18 @@ foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
 foreach (var (m, acts) in new Dictionary<string, string[]> { ["close"] = new[] { "view" }, ["chat"] = new[] { "view", "add" }, ["export"] = new[] { "view" } })
     foreach (var a in acts)
         Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-employee',$m,$a)", ("$m", m), ("$a", a));
-void Log(string user, string action, string detail = "") => Exec("INSERT INTO logs(t,username,action,detail) VALUES($t,$u,$a,$d)", ("$t", Now()), ("$u", user), ("$a", action), ("$d", detail));
+var serverLogPath = Path.Combine(dataDir, "server.log");
+try { var lf = new FileInfo(serverLogPath); if (lf.Exists && lf.Length > 5 * 1024 * 1024) File.Move(serverLogPath, serverLogPath + ".old", true); } catch { }
+var fileLogLock = new object();
+void FileLog(string msg)
+{
+    try { lock (fileLogLock) File.AppendAllText(serverLogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {msg}\n"); } catch { }
+}
+void Log(string user, string action, string detail = "")
+{
+    Exec("INSERT INTO logs(t,username,action,detail) VALUES($t,$u,$a,$d)", ("$t", Now()), ("$u", user), ("$a", action), ("$d", detail));
+    FileLog($"[{user}] {action} {detail}".TrimEnd());
+}
 
 // 全局同步序号：所有表的 version 统一取全局递增序号，客户端按水位拉取才不会漏掉新记录
 Exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER)");
@@ -218,8 +247,83 @@ bool PeriodLocked(string bookId, string ym) =>
 object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
-app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 hecunzhen 或 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.8" }));
+app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.9", port = serverPort }));
+
+// ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
+bool IsLoopback(HttpRequest req)
+{
+    var ip = req.HttpContext.Connection.RemoteIpAddress;
+    return ip != null && System.Net.IPAddress.IsLoopback(ip);
+}
+object LocalDeny() => new { ok = false, err = "本机管理接口仅允许服务器本机访问" };
+app.MapGet("/api/local/status", (HttpRequest req) =>
+{
+    if (!IsLoopback(req)) return Results.Json(LocalDeny());
+    long SizeOf(string f) { try { var fi = new FileInfo(f); return fi.Exists ? fi.Length : 0; } catch { return 0; } }
+    long dataTotal = 0; string lastBackup = ""; DateTime lastBackupTime = DateTime.MinValue;
+    try
+    {
+        foreach (var f in Directory.GetFiles(dataDir))
+        {
+            dataTotal += SizeOf(f);
+            var n = Path.GetFileName(f);
+            if (n.StartsWith("backup-") && n.EndsWith(".db")) { var t = File.GetLastWriteTime(f); if (t > lastBackupTime) { lastBackupTime = t; lastBackup = n; } }
+        }
+    }
+    catch { }
+    var nowIso = DateTime.UtcNow.ToString("o");
+    var online = Query("SELECT DISTINCT u.username AS username, u.name AS name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.expires>$now AND u.deleted=0 ORDER BY u.username", ("$now", nowIso));
+    var sessionCount = Query("SELECT COUNT(*) AS c FROM sessions WHERE expires>$now", ("$now", nowIso))[0]["c"];
+    return Results.Json(new
+    {
+        ok = true, app = "夏种财务专业版服务器", version = "0.3.9", port = serverPort,
+        listen = $"0.0.0.0:{serverPort}", startTime = serverStartTime.ToString("yyyy-MM-dd HH:mm:ss"),
+        uptimeSeconds = (long)(DateTime.Now - serverStartTime).TotalSeconds,
+        dataDir, dbPath, dbSize = SizeOf(dbPath) + SizeOf(dbPath + "-wal") + SizeOf(dbPath + "-shm"),
+        dataDirSize = dataTotal, logPath = serverLogPath,
+        books = Query("SELECT COUNT(*) AS c FROM books WHERE deleted=0")[0]["c"],
+        users = Query("SELECT COUNT(*) AS c FROM users WHERE deleted=0")[0]["c"],
+        sessionCount, onlineUsers = online,
+        lastBackup, lastBackupTime = lastBackupTime == DateTime.MinValue ? "" : lastBackupTime.ToString("yyyy-MM-dd HH:mm:ss")
+    });
+});
+app.MapGet("/api/local/logs", (HttpRequest req) =>
+{
+    if (!IsLoopback(req)) return Results.Json(LocalDeny());
+    int limit = int.TryParse(req.Query["limit"].FirstOrDefault(), out var l) ? Math.Clamp(l, 1, 1000) : 200;
+    return Results.Json(new { ok = true, logs = Query($"SELECT t, username, action, detail FROM logs ORDER BY id DESC LIMIT {limit}") });
+});
+app.MapPost("/api/local/backup", async (HttpRequest req) =>
+{
+    if (!IsLoopback(req)) return Results.Json(LocalDeny());
+    await writeLock.WaitAsync();
+    try
+    {
+        var name = $"backup-{DateTime.Now:yyyyMMdd-HHmmss-fff}.db";
+        var dest = Path.Combine(dataDir, name);
+        using (var c = Open()) { using var cmd = c.CreateCommand(); cmd.CommandText = $"VACUUM INTO '{dest.Replace("'", "''")}'"; cmd.ExecuteNonQuery(); }
+        Log("server-manager", "手动备份数据库", name);
+        return Results.Json(new { ok = true, file = name, path = dest, size = new FileInfo(dest).Length });
+    }
+    catch (Exception ex) { return Results.Json(new { ok = false, err = "备份失败：" + ex.Message }); }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/local/reset-admin", async (HttpRequest req) =>
+{
+    if (!IsLoopback(req)) return Results.Json(LocalDeny());
+    await writeLock.WaitAsync();
+    try { ResetAdminPasswords("server-manager"); return Results.Json(new { ok = true }); }
+    catch (Exception ex) { return Results.Json(new { ok = false, err = "重置失败：" + ex.Message }); }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/local/shutdown", (HttpRequest req, IHostApplicationLifetime life) =>
+{
+    if (!IsLoopback(req)) return Results.Json(LocalDeny());
+    Log("server-manager", "停止服务器", "管理界面请求优雅停机");
+    _ = Task.Run(async () => { await Task.Delay(300); life.StopApplication(); });
+    return Results.Json(new { ok = true });
+});
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -540,7 +644,7 @@ app.MapGet("/api/users/export", (HttpRequest req) =>
     var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
     foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
     Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
-    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.8", users });
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.9", users });
 });
 app.MapPost("/api/users/import", async (HttpRequest req) =>
 {
@@ -1104,7 +1208,9 @@ app.MapPost("/api/cashier/gen-vouchers", async (HttpRequest req) =>
 
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
-Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
+Console.WriteLine($"局域网地址: http://<本机IP>:{serverPort}  数据文件: " + dbPath);
+Console.WriteLine("图形管理: 打开「夏种财务服务器管理」可启动/停止/改端口/备份/看日志（本黑窗口方式照常可用）。");
+FileLog($"服务器已启动 端口 {serverPort} 数据文件 {dbPath}");
 Console.WriteLine("初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请修改密码");
 Console.WriteLine("忘了管理员密码：关掉服务器后以参数 --reset-admin 重新启动一次（或双击安装目录「重置管理员密码.bat」），两个管理员恢复初始密码。");
 Console.WriteLine("关闭此窗口即停止服务器。");
