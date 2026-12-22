@@ -1,9 +1,9 @@
 ; 夏种财务专业版 — Setup.exe 安装向导 (Inno Setup 6)
-; 由 GitHub Actions windows-latest 构建：先 dotnet publish 服务器/客户端到 payload\server、payload\client，
+; 由 GitHub Actions windows-latest 构建：先 dotnet publish 服务器/客户端/服务器管理界面到 payload\server（含 XiazhangPro.ServerManager.exe）、payload\client，
 ; 再下载中文语言文件 ChineseSimplified.isl 到 Inno Setup 的 Languages 目录，最后 ISCC 编译本脚本。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.3.8"
+#define MyAppVersion "0.3.9"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
@@ -44,11 +44,11 @@ Name: "employee"; Description: "仅员工版（客户端）（员工电脑）"
 Name: "custom"; Description: "自定义安装（自行勾选组件）"; Flags: iscustom
 
 [Components]
-Name: "server"; Description: "服务器（装在管理员电脑，数据存本机，员工通过局域网连接）"; Types: full serveronly custom
+Name: "server"; Description: "服务器（装在管理员电脑，数据存本机，员工通过局域网连接；含「夏种财务服务器管理」图形界面）"; Types: full serveronly custom
 Name: "client"; Description: "员工版（客户端）（登录记账，断网可离线记账）"; Types: full employee custom
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式（启动服务器 / 夏种财务客户端）"; GroupDescription: "附加任务："; Flags: checkedonce
+Name: "desktopicon"; Description: "创建桌面快捷方式（夏种财务服务器管理 / 启动服务器 / 夏种财务客户端）"; GroupDescription: "附加任务："; Flags: checkedonce
 Name: "autostart"; Description: "服务器开机自启（登录 Windows 后自动启动服务器）"; GroupDescription: "附加任务："; Flags: unchecked; Components: server
 
 [Dirs]
@@ -60,6 +60,7 @@ Source: "payload\client\*"; DestDir: "{app}\客户端"; Flags: ignoreversion rec
 Source: "payload\XiazhangPro-TrustCert.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "安装完成说明.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "scripts\服务器管理.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\启动服务器.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\停止服务器.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\查本机IP.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
@@ -67,6 +68,7 @@ Source: "scripts\重置管理员密码.bat"; DestDir: "{app}"; Flags: ignorevers
 Source: "scripts\重置管理员密码.txt"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 
 [Icons]
+Name: "{group}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Components: server
 Name: "{group}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Components: server
 Name: "{group}\停止服务器"; Filename: "{app}\停止服务器.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\查本机IP"; Filename: "{app}\查本机IP.bat"; WorkingDir: "{app}"; Components: server
@@ -74,6 +76,7 @@ Name: "{group}\重置管理员密码"; Filename: "{app}\重置管理员密码.ba
 Name: "{group}\夏种财务客户端"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Components: client
 Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
 Name: "{group}\卸载夏种财务专业版"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
 Name: "{autodesktop}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
 Name: "{autodesktop}\夏种财务专业版"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Tasks: desktopicon; Components: client
 
@@ -83,6 +86,7 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""XiazhangProServer"" /
 ; 管理员安装时预置防火墙放行规则（非管理员安装则首次启动服务器时在防火墙弹窗点允许）
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""夏种财务专业版服务器"" dir=in action=allow program=""{app}\服务器\XiazhangPro.Server.exe"" enable=yes profile=any"; Flags: runhidden waituntilterminated; Components: server; Check: IsAdminInstallMode
 ; 安装完成页可选立即启动
+Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; Description: "打开服务器管理界面（图形界面启动/停止/设置服务器，推荐）"; Flags: postinstall nowait skipifsilent unchecked; Components: server
 Filename: "{app}\启动服务器.bat"; Description: "立即启动服务器（黑窗口保持开着，防火墙弹窗点允许）"; Flags: postinstall nowait skipifsilent shellexec; Components: server
 Filename: "{app}\客户端\XiazhangPro.Client.exe"; Description: "打开客户端（服务器地址填 http://本机IP:8866，本机测试填 http://127.0.0.1:8866）"; Flags: postinstall nowait skipifsilent unchecked; Components: client
 
@@ -109,7 +113,7 @@ begin
   { 勾过「不再提示」则下次安装/覆盖升级不再弹 }
   if RegQueryDWordValue(HKCU, 'Software\XiazhangPro', 'HideComponentHint', HideVal) and (HideVal = 1) then
     Exit;
-  Form := CreateCustomForm(ScaleX(540), ScaleY(380), False, True);
+  Form := CreateCustomForm(ScaleX(540), ScaleY(410), False, True);
   try
     Form.Caption := '服务器版和员工版的区别';
     Form.Position := poScreenCenter;
@@ -118,12 +122,13 @@ begin
     Lbl.Left := ScaleX(20);
     Lbl.Top := ScaleY(16);
     Lbl.Width := ScaleX(500);
-    Lbl.Height := ScaleY(290);
+    Lbl.Height := ScaleY(320);
     Lbl.AutoSize := False;
     Lbl.WordWrap := True;
     Lbl.Caption :=
       '【服务器版】装在管理员/主机电脑上，保存全部账套数据，员工电脑都连接它做账。' + #13#10 +
-      '一家公司只装一台服务器，这台电脑要保持开机，员工才能连上。' + #13#10 + #13#10 +
+      '一家公司只装一台服务器，这台电脑要保持开机，员工才能连上。' + #13#10 +
+      '勾了服务器还会装「夏种财务服务器管理」图形界面：启动/停止、改端口、备份、看日志都在里面，不用盯黑窗口。' + #13#10 + #13#10 +
       '【员工版（客户端）】每位员工的电脑都装，登录后连接服务器做账，' + #13#10 +
       '不保存公司总数据（断网时可离线记账，联网后自动同步）。' + #13#10 + #13#10 +
       '怎么勾选：' + #13#10 +
@@ -133,13 +138,13 @@ begin
     ChkNoMore := TNewCheckBox.Create(Form);
     ChkNoMore.Parent := Form;
     ChkNoMore.Left := ScaleX(20);
-    ChkNoMore.Top := ScaleY(316);
+    ChkNoMore.Top := ScaleY(346);
     ChkNoMore.Width := ScaleX(200);
     ChkNoMore.Caption := '不再提示';
     BtnOk := TNewButton.Create(Form);
     BtnOk.Parent := Form;
     BtnOk.Left := ScaleX(360);
-    BtnOk.Top := ScaleY(310);
+    BtnOk.Top := ScaleY(340);
     BtnOk.Width := ScaleX(160);
     BtnOk.Height := ScaleY(36);
     BtnOk.Caption := '我已知晓，跳过';
@@ -184,9 +189,9 @@ begin
   begin
     if MsgBox('检测到已安装旧版夏种财务专业版。' + #13#10 +
               '继续安装将覆盖程序文件，数据（服务器\xiazhang-pro-data、客户端本地库）会完整保留。' + #13#10 + #13#10 +
-              '请先关闭正在运行的服务器窗口和客户端程序，再点「确定」继续；点「取消」退出安装。',
+              '请先关闭正在运行的服务器窗口、服务器管理界面和客户端程序，再点「确定」继续；点「取消」退出安装。',
               mbConfirmation, MB_OKCANCEL) = IDCANCEL then
-      Result := '已取消安装：请先关闭服务器窗口和客户端程序后重试。';
+      Result := '已取消安装：请先关闭服务器窗口、服务器管理界面和客户端程序后重试。';
   end;
 end;
 
@@ -219,7 +224,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     if not UninstallSilent then
-      MsgBox('卸载前请先关闭服务器窗口和客户端程序，关闭后点「确定」继续。' + #13#10 + #13#10 +
+      MsgBox('卸载前请先关闭服务器窗口、服务器管理界面和客户端程序，关闭后点「确定」继续。' + #13#10 + #13#10 +
              '卸载将删除程序文件与开机自启任务，但保留数据：' + #13#10 +
              '· 服务器数据：服务器\xiazhang-pro-data' + #13#10 +
              '· 客户端本地库：客户端\xiazhang-pro-local.db' + #13#10 +
