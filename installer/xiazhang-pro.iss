@@ -63,11 +63,14 @@ Source: "安装完成说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scripts\启动服务器.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\停止服务器.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\查本机IP.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
+Source: "scripts\重置管理员密码.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
+Source: "scripts\重置管理员密码.txt"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 
 [Icons]
 Name: "{group}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Components: server
 Name: "{group}\停止服务器"; Filename: "{app}\停止服务器.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\查本机IP"; Filename: "{app}\查本机IP.bat"; WorkingDir: "{app}"; Components: server
+Name: "{group}\重置管理员密码"; Filename: "{app}\重置管理员密码.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\夏种财务客户端"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Components: client
 Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
 Name: "{group}\卸载夏种财务专业版"; Filename: "{uninstallexe}"
@@ -109,7 +112,7 @@ begin
   Form := CreateCustomForm(ScaleX(540), ScaleY(380), False, True);
   try
     Form.Caption := '服务器版和员工版的区别';
-    Form.Center;
+    Form.Position := poScreenCenter;
     Lbl := TNewStaticText.Create(Form);
     Lbl.Parent := Form;
     Lbl.Left := ScaleX(20);
@@ -205,7 +208,7 @@ begin
     if IsComponentSelected('client') then
       Info := Info + '客户端本地库: 客户端\xiazhang-pro-local.db（卸载保留）' + #13#10;
     Info := Info +
-            '初始管理员: admin / admin123（登录后请改密码）' + #13#10 +
+            '初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请改密码' + #13#10 +
             '作者: 韩晓寒 QQ:710013903' + #13#10;
     SaveStringToFile(ExpandConstant('{app}\版本信息.txt'), Info, False);
   end;
