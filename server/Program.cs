@@ -25,7 +25,9 @@ var serverStartTime = DateTime.Now;
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls($"http://0.0.0.0:{serverPort}");
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 60 * 1024 * 1024); // 聊天文件上传上限 50MB + 余量
+builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod())); // v0.4.1 HTML版服务器同步：允许浏览器跨域调用（仍需登录令牌鉴权）
 var app = builder.Build();
+app.UseCors();
 
 var baseDir = AppContext.BaseDirectory;
 var dataDir = Path.Combine(baseDir, "xiazhang-pro-data");
@@ -348,7 +350,7 @@ double R2(double v) => Math.Round(v, 2);
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.0", port = serverPort }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.1", port = serverPort }));
 
 // ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
 bool IsLoopback(HttpRequest req)
@@ -377,7 +379,7 @@ app.MapGet("/api/local/status", (HttpRequest req) =>
     var sessionCount = Query("SELECT COUNT(*) AS c FROM sessions WHERE expires>$now", ("$now", nowIso))[0]["c"];
     return Results.Json(new
     {
-        ok = true, app = "夏种财务专业版服务器", version = "0.4.0", port = serverPort,
+        ok = true, app = "夏种财务专业版服务器", version = "0.4.1", port = serverPort,
         listen = $"0.0.0.0:{serverPort}", startTime = serverStartTime.ToString("yyyy-MM-dd HH:mm:ss"),
         uptimeSeconds = (long)(DateTime.Now - serverStartTime).TotalSeconds,
         dataDir, dbPath, dbSize = SizeOf(dbPath) + SizeOf(dbPath + "-wal") + SizeOf(dbPath + "-shm"),
@@ -2205,7 +2207,7 @@ app.MapGet("/api/users/export", (HttpRequest req) =>
     var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
     foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
     Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
-    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.4.0", users });
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.4.1", users });
 });
 app.MapPost("/api/users/import", async (HttpRequest req) =>
 {
@@ -2261,6 +2263,77 @@ app.MapPost("/api/users/import", async (HttpRequest req) =>
     finally { writeLock.Release(); }
 });
 // ---------- v0.3.4: 导入账套（HTML 版单账套/整库 JSON） ----------
+
+// ---------- v0.4.1 HTML版服务器同步：账套列表 + 按 HTML 版格式导出账套 JSON ----------
+app.MapGet("/api/books/list", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "books", "view")) return Results.Json(Deny());
+    var books = Query("SELECT id, company, tax_no, start_ym, standard, COALESCE(taxpayer_type,'小规模纳税人') AS taxpayer_type, updated_at FROM books WHERE deleted=0 ORDER BY company");
+    foreach (var b in books)
+    {
+        b["subjects"] = Query("SELECT COUNT(*) AS c FROM subjects WHERE book_id=$b AND deleted=0", ("$b", b["id"]))[0]["c"];
+        b["vouchers"] = Query("SELECT COUNT(*) AS c FROM vouchers WHERE book_id=$b AND deleted=0", ("$b", b["id"]))[0]["c"];
+        b["invoices"] = Query("SELECT COUNT(*) AS c FROM invoices WHERE book_id=$b AND deleted=0", ("$b", b["id"]))[0]["c"];
+        b["data_updated_at"] = Query("SELECT MAX(t) AS t FROM (SELECT MAX(updated_at) AS t FROM vouchers WHERE book_id=$b UNION ALL SELECT MAX(updated_at) FROM subjects WHERE book_id=$b UNION ALL SELECT MAX(updated_at) FROM invoices WHERE book_id=$b UNION ALL SELECT MAX(updated_at) FROM books WHERE id=$b)", ("$b", b["id"]))[0]["t"];
+    }
+    return Results.Json(new { ok = true, books });
+});
+app.MapGet("/api/books/export", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "books", "view")) return Results.Json(Deny());
+    string id = req.Query["id"].FirstOrDefault() ?? "";
+    var bk = Query("SELECT * FROM books WHERE id=$id AND deleted=0", ("$id", id));
+    if (bk.Count == 0) return Results.Json(new { ok = false, err = "账套不存在" });
+    var b = bk[0];
+    string TypeOf(string code) => code.StartsWith("1") ? "asset" : code.StartsWith("2") ? "liability" : code.StartsWith("3") ? "equity" : code.StartsWith("4") ? "cost" : "profit";
+    var subjects = Query("SELECT code, name, direction, COALESCE(opening,0) AS opening, COALESCE(qty_enabled,0) AS qty_enabled, COALESCE(unit,'') AS unit, COALESCE(opening_qty,0) AS opening_qty, COALESCE(opening_price,0) AS opening_price FROM subjects WHERE book_id=$b AND deleted=0 ORDER BY code", ("$b", id))
+        .Select(r => new Dictionary<string, object?>
+        {
+            ["code"] = r["code"], ["name"] = r["name"], ["type"] = TypeOf((string)r["code"]!),
+            ["dir"] = (string?)r["direction"] == "贷" ? "credit" : "debit", ["opening"] = r["opening"],
+            ["qtyEnabled"] = Convert.ToInt64(r["qty_enabled"] ?? 0L) == 1, ["unit"] = r["unit"],
+            ["opening_qty"] = r["opening_qty"], ["opening_price"] = r["opening_price"]
+        }).ToList();
+    var vouchers = new List<Dictionary<string, object?>>();
+    foreach (var v in Query("SELECT id, vno, vdate, summary, status FROM vouchers WHERE book_id=$b AND deleted=0 ORDER BY vdate, vno", ("$b", id)))
+    {
+        string vno = (string?)v["vno"] ?? "";
+        string word = "记"; int no = 0;
+        var m = System.Text.RegularExpressions.Regex.Match(vno, @"^(.*)-(\d+)$");
+        if (m.Success) { word = m.Groups[1].Value; int.TryParse(m.Groups[2].Value, out no); }
+        var lines = Query("SELECT subject_code, debit, credit, COALESCE(quantity,0) AS quantity FROM voucher_lines WHERE voucher_id=$v", ("$v", v["id"]))
+            .Select(l => new Dictionary<string, object?> { ["code"] = l["subject_code"], ["debit"] = l["debit"], ["credit"] = l["credit"], ["quantity"] = l["quantity"] }).ToList();
+        vouchers.Add(new Dictionary<string, object?>
+        {
+            ["id"] = v["id"], ["date"] = v["vdate"], ["word"] = word, ["no"] = no,
+            ["summary"] = v["summary"], ["lines"] = lines, ["audited"] = (string?)v["status"] == "audited"
+        });
+    }
+    var invoices = Query("SELECT id, kind, inv_no, inv_date, partner_name, amount, tax FROM invoices WHERE book_id=$b AND deleted=0 ORDER BY inv_date", ("$b", id))
+        .Select(r => new Dictionary<string, object?>
+        {
+            ["id"] = r["id"], ["kind"] = r["kind"], ["date"] = r["inv_date"], ["no"] = r["inv_no"],
+            ["party"] = r["partner_name"], ["amount"] = r["amount"], ["tax"] = r["tax"]
+        }).ToList();
+    var locked = Query("SELECT ym FROM periods WHERE book_id=$b AND locked=1 AND deleted=0 ORDER BY ym", ("$b", id)).Select(r => r["ym"]).ToList();
+    Log((string)u["username"]!, "HTML同步导出账套", (string?)b["company"] ?? "");
+    return Results.Json(new
+    {
+        ok = true,
+        book = new
+        {
+            company = b["company"], taxNo = b["tax_no"], startYM = b["start_ym"], standard = b["standard"],
+            taxpayerType = b.TryGetValue("taxpayer_type", out var tt) && tt != null ? tt : "小规模纳税人"
+        },
+        data = new
+        {
+            company = b["company"], startYM = b["start_ym"], standard = b["standard"],
+            subjects, vouchers, invoices, locked, seq = vouchers.Count + invoices.Count + 100
+        }
+    });
+});
 app.MapPost("/api/import/book", async (HttpRequest req) =>
 {
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
@@ -2295,18 +2368,39 @@ app.MapPost("/api/import/book", async (HttpRequest req) =>
             {
                 string company = GS(meta, "company") is { Length: > 0 } c0 ? c0 : GS(data, "company");
                 if (company == "") company = "导入账套";
-                if (Query("SELECT id FROM books WHERE company=$c AND deleted=0", ("$c", company)).Count > 0)
+                string? replaceBookId = null;
+                var dupRows = Query("SELECT id FROM books WHERE company=$c AND deleted=0", ("$c", company));
+                if (dupRows.Count > 0)
                 {
                     if (mode == "skip") { skipped++; continue; }
-                    company += "（导入" + DateTime.Now.ToString("MMddHHmm") + "）";
+                    if (mode == "replace")
+                    {
+                        // v0.4.1 HTML版一键上传覆盖：删旧账套及其全部子数据，再按导入内容重建（调用方已二次确认）
+                        // 只清核心账套数据（科目/凭证/发票/结账期间），保留账套本身与扩展模块数据（固定资产/库存/工资等不受 HTML 同步影响）
+                        foreach (var dr in dupRows)
+                        {
+                            string oldId = (string)dr["id"]!;
+                            Exec("DELETE FROM voucher_lines WHERE voucher_id IN (SELECT id FROM vouchers WHERE book_id=$b)", ("$b", oldId));
+                            foreach (var t in new[] { "subjects", "vouchers", "invoices", "periods" })
+                                Exec($"DELETE FROM {t} WHERE book_id=$b", ("$b", oldId));
+                            Exec("UPDATE books SET updated_at=$now, updated_by=$by, version=$ver WHERE id=$b", ("$now", Now()), ("$by", u["username"]), ("$ver", NextSeq()), ("$b", oldId));
+                            replaceBookId = oldId;
+                        }
+                    }
+                    else company += "（导入" + DateTime.Now.ToString("MMddHHmm") + "）";
                 }
-                string bookId = Guid.NewGuid().ToString("N");
+                string bookId = replaceBookId ?? Guid.NewGuid().ToString("N");
                 string startYm = GS(meta, "startYM") is { Length: 7 } sy ? sy : GS(data, "startYM") is { Length: 7 } sy2 ? sy2 : DateTime.Now.ToString("yyyy-MM");
                 string taxpayerType = GS(meta, "taxpayerType") is { Length: > 0 } tt0 ? tt0 : GS(meta, "taxpayer_type") is { Length: > 0 } tt1 ? tt1 : GS(data, "taxpayerType");
                 if (taxpayerType != "一般纳税人") taxpayerType = "小规模纳税人";
-                Exec("INSERT INTO books(id,company,tax_no,start_ym,standard,taxpayer_type,enabled,version,updated_at,updated_by) VALUES($id,$c,$t,$ym,$s,$tt,1,$ver,$now,$by)",
-                    ("$id", bookId), ("$c", company), ("$t", GS(meta, "taxNo")), ("$ym", startYm),
-                    ("$s", GS(meta, "standard") is { Length: > 0 } st ? st : "小企业会计准则"), ("$tt", taxpayerType), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                if (replaceBookId == null)
+                    Exec("INSERT INTO books(id,company,tax_no,start_ym,standard,taxpayer_type,enabled,version,updated_at,updated_by) VALUES($id,$c,$t,$ym,$s,$tt,1,$ver,$now,$by)",
+                        ("$id", bookId), ("$c", company), ("$t", GS(meta, "taxNo")), ("$ym", startYm),
+                        ("$s", GS(meta, "standard") is { Length: > 0 } st ? st : "小企业会计准则"), ("$tt", taxpayerType), ("$ver", NextSeq()), ("$now", Now()), ("$by", u["username"]));
+                else
+                    Exec("UPDATE books SET tax_no=$t, start_ym=$ym, standard=$s, taxpayer_type=$tt WHERE id=$id",
+                        ("$id", bookId), ("$t", GS(meta, "taxNo")), ("$ym", startYm),
+                        ("$s", GS(meta, "standard") is { Length: > 0 } st2 ? st2 : "小企业会计准则"), ("$tt", taxpayerType));
                 nb++;
                 var subjNames = new Dictionary<string, string>();
                 if (data.TryGetProperty("subjects", out var subs) && subs.ValueKind == System.Text.Json.JsonValueKind.Array)
