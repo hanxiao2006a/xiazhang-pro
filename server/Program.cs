@@ -353,7 +353,7 @@ double R2(double v) => Math.Round(v, 2);
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.2", port = serverPort }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.3", port = serverPort }));
 
 // ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
 bool IsLoopback(HttpRequest req)
