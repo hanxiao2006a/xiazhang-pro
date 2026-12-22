@@ -1,9 +1,9 @@
 @echo off
-chcp 65001 >nul
-echo æœ¬æœºå±€åŸŸç½‘ IPv4 åœ°å€å¦‚ä¸‹ï¼Œå‘˜å·¥å®¢æˆ·ç«¯æœåŠ¡å™¨åœ°å€å¡« http://è¯¥IP:8866 ï¼š
+chcp 936 >nul
+echo ±¾»ú¾ÖÓòÍø IPv4 µØÖ·ÈçÏÂ£¬Ô±¹¤¿Í»§¶Ë·þÎñÆ÷µØÖ·Ìî http://¸ÃIP:8866 £º
 echo.
 ipconfig | findstr /C:"IPv4"
 echo.
-echo å…¨éƒ¨ç½‘å¡ä¿¡æ¯ï¼š
+echo È«²¿Íø¿¨ÐÅÏ¢£º
 ipconfig
 pause
