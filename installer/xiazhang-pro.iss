@@ -1,9 +1,11 @@
 ; 夏种财务专业版 — Setup.exe 安装向导 (Inno Setup 6)
 ; 由 GitHub Actions windows-latest 构建：先 dotnet publish 服务器/客户端/服务器管理界面到 payload\server（含 XiazhangPro.ServerManager.exe）、payload\client，
 ; 再下载中文语言文件 ChineseSimplified.isl 到 Inno Setup 的 Languages 目录，最后 ISCC 编译本脚本。
+; v0.4.3 新增「使用教程」组件：workflow 先从本仓库 tutorial-assets-v1 Release 下载 10 集横竖双版 MG 教程（20 个 MP4）+中英文档包，
+; 校验 SHA256 后组装到 payload\tutorial，装到 {app}\使用教程（横屏/竖屏/docs/教程图片/文档教程），桌面与开始菜单建「夏种财务使用教程」快捷方式。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.4.2"
+#define MyAppVersion "0.4.3"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
@@ -38,17 +40,18 @@ Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Types]
 ; 预设只是快捷勾选：安装时「服务器」与「员工版（客户端）」可同时勾选，也可只选其一，默认两项都勾（full）
-Name: "full"; Description: "服务器 + 员工版（客户端）（管理员电脑，推荐）"
-Name: "serveronly"; Description: "仅服务器"
-Name: "employee"; Description: "仅员工版（客户端）（员工电脑）"
+Name: "full"; Description: "服务器 + 员工版（客户端）+ 使用教程（管理员电脑，推荐）"
+Name: "serveronly"; Description: "仅服务器 + 使用教程"
+Name: "employee"; Description: "仅员工版（客户端）+ 使用教程（员工电脑）"
 Name: "custom"; Description: "自定义安装（自行勾选组件）"; Flags: iscustom
 
 [Components]
 Name: "server"; Description: "服务器（装在管理员电脑，数据存本机，员工通过局域网连接；含「夏种财务服务器管理」图形界面）"; Types: full serveronly custom
 Name: "client"; Description: "员工版（客户端）（登录记账，断网可离线记账）"; Types: full employee custom
+Name: "tutorial"; Description: "使用教程（MG 动画 10 集横竖双版 + 中英文对照文档 + 文档教程，约 390MB，装后桌面「夏种财务使用教程」打开）"; Types: full serveronly employee custom
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式（夏种财务服务器管理 / 启动服务器 / 夏种财务客户端）"; GroupDescription: "附加任务："; Flags: checkedonce
+Name: "desktopicon"; Description: "创建桌面快捷方式（夏种财务服务器管理 / 启动服务器 / 夏种财务客户端 / 夏种财务使用教程）"; GroupDescription: "附加任务："; Flags: checkedonce
 Name: "autostart"; Description: "服务器开机自启（登录 Windows 后自动启动服务器）"; GroupDescription: "附加任务："; Flags: unchecked; Components: server
 
 [Dirs]
@@ -57,6 +60,7 @@ Name: "{app}\服务器\xiazhang-pro-data"; Components: server
 [Files]
 Source: "payload\server\*"; DestDir: "{app}\服务器"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: server
 Source: "payload\client\*"; DestDir: "{app}\客户端"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: client
+Source: "payload\tutorial\*"; DestDir: "{app}\使用教程"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: tutorial
 Source: "payload\XiazhangPro-TrustCert.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "安装完成说明.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,11 +78,13 @@ Name: "{group}\停止服务器"; Filename: "{app}\停止服务器.bat"; WorkingD
 Name: "{group}\查本机IP"; Filename: "{app}\查本机IP.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\重置管理员密码"; Filename: "{app}\重置管理员密码.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\夏种财务客户端"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Components: client
+Name: "{group}\夏种财务使用教程"; Filename: "{app}\使用教程"; Components: tutorial
 Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
 Name: "{group}\卸载夏种财务专业版"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
 Name: "{autodesktop}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
 Name: "{autodesktop}\夏种财务专业版"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Tasks: desktopicon; Components: client
+Name: "{autodesktop}\夏种财务使用教程"; Filename: "{app}\使用教程"; Tasks: desktopicon; Components: tutorial
 
 [Run]
 ; 服务器开机自启：创建计划任务（当前用户登录时启动服务器）
@@ -113,7 +119,7 @@ begin
   { 勾过「不再提示」则下次安装/覆盖升级不再弹 }
   if RegQueryDWordValue(HKCU, 'Software\XiazhangPro', 'HideComponentHint', HideVal) and (HideVal = 1) then
     Exit;
-  Form := CreateCustomForm(ScaleX(540), ScaleY(410), False, True);
+  Form := CreateCustomForm(ScaleX(540), ScaleY(450), False, True);
   try
     Form.Caption := '服务器版和员工版的区别';
     Form.Position := poScreenCenter;
@@ -122,7 +128,7 @@ begin
     Lbl.Left := ScaleX(20);
     Lbl.Top := ScaleY(16);
     Lbl.Width := ScaleX(500);
-    Lbl.Height := ScaleY(320);
+    Lbl.Height := ScaleY(360);
     Lbl.AutoSize := False;
     Lbl.WordWrap := True;
     Lbl.Caption :=
@@ -134,17 +140,19 @@ begin
       '怎么勾选：' + #13#10 +
       '· 管理员电脑：两项都勾（服务器 + 员工版）' + #13#10 +
       '· 员工电脑：只勾「员工版（客户端）」' + #13#10 +
-      '· 只当主机的电脑：只勾「服务器」';
+      '· 只当主机的电脑：只勾「服务器」' + #13#10 + #13#10 +
+      '【使用教程】MG 动画 10 集横竖双版 + 中英文对照文档 + 文档教程（约 390MB），默认勾选；' + #13#10 +
+      '装后双击桌面「夏种财务使用教程」打开教程文件夹，空间紧张的电脑可取消勾选。';
     ChkNoMore := TNewCheckBox.Create(Form);
     ChkNoMore.Parent := Form;
     ChkNoMore.Left := ScaleX(20);
-    ChkNoMore.Top := ScaleY(346);
+    ChkNoMore.Top := ScaleY(386);
     ChkNoMore.Width := ScaleX(200);
     ChkNoMore.Caption := '不再提示';
     BtnOk := TNewButton.Create(Form);
     BtnOk.Parent := Form;
     BtnOk.Left := ScaleX(360);
-    BtnOk.Top := ScaleY(340);
+    BtnOk.Top := ScaleY(380);
     BtnOk.Width := ScaleX(160);
     BtnOk.Height := ScaleY(36);
     BtnOk.Caption := '我已知晓，跳过';
@@ -173,7 +181,7 @@ begin
   begin
     if (not IsComponentSelected('server')) and (not IsComponentSelected('client')) then
     begin
-      MsgBox('请至少勾选一项：「服务器」和「员工版（客户端）」可以同时勾选，也可以只选其中一项。',
+      MsgBox('请至少勾选一项：「服务器」和「员工版（客户端）」可以同时勾选，也可以只选其中一项（只装「使用教程」不行）。',
              mbInformation, MB_OK);
       Result := False;
     end;
@@ -212,6 +220,8 @@ begin
       Info := Info + '服务器数据目录: 服务器\xiazhang-pro-data（覆盖安装与卸载均保留）' + #13#10;
     if IsComponentSelected('client') then
       Info := Info + '客户端本地库: 客户端\xiazhang-pro-local.db（卸载保留）' + #13#10;
+    if IsComponentSelected('tutorial') then
+      Info := Info + '使用教程: 使用教程\（MG 动画 10 集横竖双版 + 中英文对照文档，桌面「夏种财务使用教程」打开）' + #13#10;
     Info := Info +
             '初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请改密码' + #13#10 +
             '作者: 韩晓寒 QQ:710013903' + #13#10;
