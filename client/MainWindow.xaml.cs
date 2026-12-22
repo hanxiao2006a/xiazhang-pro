@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     string _curMonth = DateTime.Now.ToString("yyyy-MM"), _selBookId = "", _editBookId = "", _bookKey = "", _curPage = "home";
     int _bookPage = 1;
     bool _loadingCombo;
+    bool _ready; // InitializeComponent+启动初始化完成标志：XAML 属性设置期触发的事件（IsChecked/SelectionChanged 等）在此之前一律忽略，防引用未就绪控件/本地库未建表崩溃（Han 2026-12-22 v0.3.7 真机报错）
     bool _backupPromptShown, _loadingBackupUi, _backingUp; // 缓存数据备份弹窗/设置页状态
     readonly List<(string, CheckBox)> _assignChecks = new();
     // v0.3.4 功能补全状态
@@ -49,6 +50,7 @@ public partial class MainWindow : Window
         SafeStep("月份初始化", InitMonths);
         SafeStep("主题恢复", ApplySavedTheme);
         SafeStep("自定义快捷键加载", LoadCustomShortcuts);
+        _ready = true;
         PreviewKeyDown += OnShortcutKey;
         PreviewMouseRightButtonDown += OnButtonRightDoubleClick;
     }
@@ -741,15 +743,15 @@ public partial class MainWindow : Window
     }
     void OnBookChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loadingCombo) return;
+        if (!_ready || _loadingCombo) return;
         if (BookCombo.SelectedItem is ComboBoxItem it) { _selBookId = (string)it.Tag; RefreshGrids(); }
     }
     void OnMonthChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loadingCombo) return;
+        if (!_ready || _loadingCombo) return;
         if (MonthCombo.SelectedItem is string m) { _curMonth = m; RefreshGrids(); }
     }
-    void OnBookSearch(object sender, TextChangedEventArgs e) { _bookKey = BookKeyBox.Text.Trim(); _bookPage = 1; RefreshGrids(); }
+    void OnBookSearch(object sender, TextChangedEventArgs e) { if (!_ready) return; _bookKey = BookKeyBox.Text.Trim(); _bookPage = 1; RefreshGrids(); }
     void OnBookPrev(object sender, RoutedEventArgs e) { _bookPage--; RefreshGrids(); }
     void OnBookNext(object sender, RoutedEventArgs e) { _bookPage++; RefreshGrids(); }
     void OnEnterBook(object sender, RoutedEventArgs e)
@@ -1065,7 +1067,7 @@ public partial class MainWindow : Window
     }
     void OnMinimalIconToggle(object sender, RoutedEventArgs e)
     {
-        if (_applyingMinimalIcon) return;
+        if (!_ready || _applyingMinimalIcon) return;
         bool on = MinimalIconCheck.IsChecked == true;
         ApplyMinimalIcon(on);
         ExecLocal("INSERT INTO meta(k,v) VALUES('minimalicon',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", on ? "1" : "0"));
@@ -1237,7 +1239,7 @@ public partial class MainWindow : Window
     }
     void OnNavDividerToggle(object sender, RoutedEventArgs e)
     {
-        if (_applyingNavDivider) return;
+        if (!_ready || _applyingNavDivider) return;
         bool show = NavDividerCheck.IsChecked == true;
         ApplyNavDivider(show);
         ExecLocal("INSERT INTO meta(k,v) VALUES('navdivider',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", show ? "1" : "0"));
@@ -1249,7 +1251,7 @@ public partial class MainWindow : Window
         AlphaVal.Text = $"{(int)v}%";
         ExecLocal("INSERT INTO meta(k,v) VALUES('alpha',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", ((int)v).ToString()));
     }
-    void OnAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetAlpha(e.NewValue); }
+    void OnAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (_ready && IsLoaded) SetAlpha(e.NewValue); }
     void OnAlphaReset(object sender, RoutedEventArgs e) { AlphaSlider.Value = 100; SetAlpha(100); }
     // 导航栏背景透明度（Han 2026-12-22）：0–100%，只透渐变背景画刷，文字图标清晰；本机保存重启恢复
     void SetNavAlpha(double v)
@@ -1259,7 +1261,7 @@ public partial class MainWindow : Window
         ApplyGradient(); // 按当前主题/方向/形式重建 NavBrush 并带上透明度
         ExecLocal("INSERT INTO meta(k,v) VALUES('navalpha',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", ((int)_navAlpha).ToString()));
     }
-    void OnNavAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetNavAlpha(e.NewValue); }
+    void OnNavAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (_ready && IsLoaded) SetNavAlpha(e.NewValue); }
     void OnNavAlphaReset(object sender, RoutedEventArgs e) { NavAlphaSlider.Value = 100; SetNavAlpha(100); }
     // ---------- 缓存数据备份（Han 2026-12-22：登录弹窗提示，可跳过；参照 HTML 版缓存文件设置） ----------
     // 配置存 %AppData%\XiazhangPro\cache-backup.ini（dir=备份文件夹 / prompt=1提示0不再提示 / last=最近备份时间）
@@ -1421,7 +1423,7 @@ public partial class MainWindow : Window
     }
     void OnCacheBackupPromptToggle(object sender, RoutedEventArgs e)
     {
-        if (_loadingBackupUi) return;
+        if (!_ready || _loadingBackupUi) return;
         var cfg = LoadCacheBackupCfg();
         cfg["prompt"] = CacheBackupPromptCheck.IsChecked == true ? "1" : "0";
         SaveCacheBackupCfg(cfg);
@@ -1805,6 +1807,7 @@ public partial class MainWindow : Window
     }
     void OnUserSel(object sender, SelectionChangedEventArgs e)
     {
+        if (!_ready) return;
         int i = UsersGrid.SelectedIndex;
         if (i < 0 || i >= _userIds.Count) return;
         var perms = QueryLocal("SELECT module, action FROM cache_user_perms WHERE user_id=$u", ("$u", _userIds[i]))
@@ -2067,6 +2070,7 @@ public partial class MainWindow : Window
     }
     void OnWifiSelect(object sender, SelectionChangedEventArgs e)
     {
+        if (!_ready) return;
         int i = WifiList.SelectedIndex;
         if (i < 0 || i >= _wifiNets.Count) { WifiSelLabel.Text = "未选中网络"; return; }
         var n = _wifiNets[i];
@@ -2298,6 +2302,7 @@ public partial class MainWindow : Window
     }
     void OnLanSelect(object sender, SelectionChangedEventArgs e)
     {
+        if (!_ready) return;
         int i = LanPeerList.SelectedIndex;
         LanSelLabel.Text = i >= 0 && i < _lanPeerIps.Count ? "选中：" + LanPeerList.Items[i] : "未选中员工";
     }
