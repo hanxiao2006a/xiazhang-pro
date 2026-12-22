@@ -31,18 +31,21 @@ InfoAfterFile=安装完成说明.txt
 CloseApplications=yes
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
+UsePreviousSetupType=yes
 
 [Languages]
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Types]
-Name: "full"; Description: "管理员电脑（服务器 + 客户端）"
-Name: "employee"; Description: "员工电脑（仅客户端）"
-Name: "custom"; Description: "自定义安装"; Flags: iscustom
+; 预设只是快捷勾选：安装时「服务器」与「员工版（客户端）」可同时勾选，也可只选其一，默认两项都勾（full）
+Name: "full"; Description: "服务器 + 员工版（客户端）（管理员电脑，推荐）"
+Name: "serveronly"; Description: "仅服务器"
+Name: "employee"; Description: "仅员工版（客户端）（员工电脑）"
+Name: "custom"; Description: "自定义安装（自行勾选组件）"; Flags: iscustom
 
 [Components]
-Name: "server"; Description: "服务器端（装在管理员电脑，数据存本机，员工通过局域网连接）"; Types: full custom
-Name: "client"; Description: "客户端（员工登录记账，断网可离线记账）"; Types: full employee custom; Flags: fixed
+Name: "server"; Description: "服务器（装在管理员电脑，数据存本机，员工通过局域网连接）"; Types: full serveronly custom
+Name: "client"; Description: "员工版（客户端）（登录记账，断网可离线记账）"; Types: full employee custom
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式（启动服务器 / 夏种财务客户端）"; GroupDescription: "附加任务："; Flags: checkedonce
@@ -85,6 +88,90 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""XiazhangProServer"" /
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""夏种财务专业版服务器"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwRule"
 
 [Code]
+var
+  ComponentHintShown: Boolean;
+
+{ 组件选择页首次进入时弹窗：讲清服务器版与员工版区别（Han 2026-12-22） }
+procedure ShowComponentHint;
+var
+  Form: TSetupForm;
+  Lbl: TNewStaticText;
+  ChkNoMore: TNewCheckBox;
+  BtnOk: TNewButton;
+  HideVal: Cardinal;
+begin
+  if ComponentHintShown or WizardSilent then
+    Exit;
+  ComponentHintShown := True;
+  { 勾过「不再提示」则下次安装/覆盖升级不再弹 }
+  if RegQueryDWordValue(HKCU, 'Software\XiazhangPro', 'HideComponentHint', HideVal) and (HideVal = 1) then
+    Exit;
+  Form := CreateCustomForm(ScaleX(540), ScaleY(380), False, True);
+  try
+    Form.Caption := '服务器版和员工版的区别';
+    Form.Center;
+    Lbl := TNewStaticText.Create(Form);
+    Lbl.Parent := Form;
+    Lbl.Left := ScaleX(20);
+    Lbl.Top := ScaleY(16);
+    Lbl.Width := ScaleX(500);
+    Lbl.Height := ScaleY(290);
+    Lbl.AutoSize := False;
+    Lbl.WordWrap := True;
+    Lbl.Caption :=
+      '【服务器版】装在管理员/主机电脑上，保存全部账套数据，员工电脑都连接它做账。' + #13#10 +
+      '一家公司只装一台服务器，这台电脑要保持开机，员工才能连上。' + #13#10 + #13#10 +
+      '【员工版（客户端）】每位员工的电脑都装，登录后连接服务器做账，' + #13#10 +
+      '不保存公司总数据（断网时可离线记账，联网后自动同步）。' + #13#10 + #13#10 +
+      '怎么勾选：' + #13#10 +
+      '· 管理员电脑：两项都勾（服务器 + 员工版）' + #13#10 +
+      '· 员工电脑：只勾「员工版（客户端）」' + #13#10 +
+      '· 只当主机的电脑：只勾「服务器」';
+    ChkNoMore := TNewCheckBox.Create(Form);
+    ChkNoMore.Parent := Form;
+    ChkNoMore.Left := ScaleX(20);
+    ChkNoMore.Top := ScaleY(316);
+    ChkNoMore.Width := ScaleX(200);
+    ChkNoMore.Caption := '不再提示';
+    BtnOk := TNewButton.Create(Form);
+    BtnOk.Parent := Form;
+    BtnOk.Left := ScaleX(360);
+    BtnOk.Top := ScaleY(310);
+    BtnOk.Width := ScaleX(160);
+    BtnOk.Height := ScaleY(36);
+    BtnOk.Caption := '我已知晓，跳过';
+    BtnOk.ModalResult := mrOk;
+    BtnOk.Default := True;
+    Form.ActiveControl := BtnOk;
+    Form.ShowModal;
+    if ChkNoMore.Checked then
+      RegWriteDWordValue(HKCU, 'Software\XiazhangPro', 'HideComponentHint', 1);
+  finally
+    Form.Free;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectComponents then
+    ShowComponentHint;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  { 服务器与员工版可同时勾选，也可只选其一，但不能两项都不选 }
+  if CurPageID = wpSelectComponents then
+  begin
+    if (not IsComponentSelected('server')) and (not IsComponentSelected('client')) then
+    begin
+      MsgBox('请至少勾选一项：「服务器」和「员工版（客户端）」可以同时勾选，也可以只选其中一项。',
+             mbInformation, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -107,12 +194,17 @@ begin
   if CurStep = ssPostInstall then
   begin
     Info := '夏种财务专业版 v{#MyAppVersion}（安装向导版）' + #13#10;
-    if IsComponentSelected('server') then
-      Info := Info + '已安装组件: 服务器 + 客户端' + #13#10 +
-              '服务器数据目录: 服务器\xiazhang-pro-data（覆盖安装与卸载均保留）' + #13#10
+    if IsComponentSelected('server') and IsComponentSelected('client') then
+      Info := Info + '已安装组件: 服务器 + 员工版（客户端）' + #13#10
+    else if IsComponentSelected('server') then
+      Info := Info + '已安装组件: 仅服务器' + #13#10
     else
-      Info := Info + '已安装组件: 仅客户端（员工电脑）' + #13#10;
-    Info := Info + '客户端本地库: 客户端\xiazhang-pro-local.db（卸载保留）' + #13#10 +
+      Info := Info + '已安装组件: 仅员工版（客户端）' + #13#10;
+    if IsComponentSelected('server') then
+      Info := Info + '服务器数据目录: 服务器\xiazhang-pro-data（覆盖安装与卸载均保留）' + #13#10;
+    if IsComponentSelected('client') then
+      Info := Info + '客户端本地库: 客户端\xiazhang-pro-local.db（卸载保留）' + #13#10;
+    Info := Info +
             '初始管理员: admin / admin123（登录后请改密码）' + #13#10 +
             '作者: 韩晓寒 QQ:710013903' + #13#10;
     SaveStringToFile(ExpandConstant('{app}\版本信息.txt'), Info, False);
