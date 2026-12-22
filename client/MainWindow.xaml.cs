@@ -16,7 +16,7 @@ namespace XiazhangPro.Client;
 // 员工客户端：本地 SQLite 缓存 + 离线记账 + 联网增量同步
 public partial class MainWindow : Window
 {
-    readonly string _dbPath = System.IO.Path.Combine(AppContext.BaseDirectory, "xiazhang-pro-local.db");
+    string _dbPath = System.IO.Path.Combine(AppContext.BaseDirectory, "xiazhang-pro-local.db"); // 程序目录不可写时 InitLocal 自动切 %AppData%\XiazhangPro
     readonly HttpClient _http = new() { Timeout = TimeSpan.FromMinutes(3) }; // 导入账套/聊天文件传送需要更长超时
     string _server = "http://127.0.0.1:8866", _token = "", _user = "", _userId = "";
     long _watermark;
@@ -41,7 +41,22 @@ public partial class MainWindow : Window
     readonly Dictionary<string, (string combo, string name, string page)> _customKeys = new();
     ButtonBase? _lastRightBtn; DateTime _lastRightTime; bool _shortcutDialogOpen;
 
-    public MainWindow() { InitializeComponent(); InitLocal(); InitMonths(); ApplySavedTheme(); LoadCustomShortcuts(); PreviewKeyDown += OnShortcutKey; PreviewMouseRightButtonDown += OnButtonRightDoubleClick; }
+    public MainWindow()
+    {
+        InitializeComponent();
+        // 防御式初始化（Han 2026-12-22 双击不启动）：单项失败写日志继续，绝不拖垮整个启动静默消失
+        SafeStep("本地库初始化", InitLocal);
+        SafeStep("月份初始化", InitMonths);
+        SafeStep("主题恢复", ApplySavedTheme);
+        SafeStep("自定义快捷键加载", LoadCustomShortcuts);
+        PreviewKeyDown += OnShortcutKey;
+        PreviewMouseRightButtonDown += OnButtonRightDoubleClick;
+    }
+    static void SafeStep(string stage, Action step)
+    {
+        try { step(); }
+        catch (Exception ex) { App.LogError("启动-" + stage, ex); }
+    }
     string Pw() => PassTextBox.Visibility == Visibility.Visible ? PassTextBox.Text : PassBox.Password;
     void InitMonths()
     {
@@ -73,6 +88,21 @@ public partial class MainWindow : Window
     }
     void InitLocal()
     {
+        try { InitLocalCore(); }
+        catch (Exception ex)
+        {
+            // 程序目录不可写/本地库损坏锁定（如装在 Program Files、覆盖安装残留 WAL）：
+            // 切到 %AppData%\XiazhangPro 重建本地缓存库再试，仍失败才抛出由 SafeStep 记录
+            App.LogError("本地库初始化失败，切换 AppData 路径", ex);
+            string dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "XiazhangPro");
+            System.IO.Directory.CreateDirectory(dir);
+            _dbPath = System.IO.Path.Combine(dir, "xiazhang-pro-local.db");
+            InitLocalCore();
+        }
+    }
+    void InitLocalCore()
+    {
         ExecLocal("""
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS cache_users(id TEXT PRIMARY KEY, username TEXT, name TEXT, pass_hash TEXT, role_id TEXT, enabled INTEGER, version INTEGER, deleted INTEGER);
@@ -102,9 +132,9 @@ public partial class MainWindow : Window
             if (QueryLocal($"SELECT name FROM pragma_table_info('cache_lines') WHERE name='{col}'").Count == 0)
                 ExecLocal($"ALTER TABLE cache_lines ADD COLUMN {col} TEXT DEFAULT ''");
         var m = QueryLocal("SELECT v FROM meta WHERE k='watermark'");
-        _watermark = m.Count > 0 ? long.Parse((string)m[0]["v"]!) : 0;
+        _watermark = m.Count > 0 && m[0]["v"] is string wm && long.TryParse(wm, out var wv) ? wv : 0;
         var s = QueryLocal("SELECT v FROM meta WHERE k='server'");
-        if (s.Count > 0) ServerBox.Text = (string)s[0]["v"]!;
+        if (s.Count > 0 && s[0]["v"] is string sv && sv != "") ServerBox.Text = sv;
     }
     string Hash(string pw) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("xzpro$" + pw))).ToLowerInvariant();
     string CurBook()
@@ -1173,30 +1203,26 @@ public partial class MainWindow : Window
         }
         MarkBg();
     }
+    // meta 空值安全读取：v 为 NULL 时旧写法 ContainsKey((string)null) 会抛异常拖垮启动
+    string? MetaStr(string k)
+    {
+        var r = QueryLocal("SELECT v FROM meta WHERE k=$k", ("$k", k));
+        return r.Count > 0 ? r[0]["v"] as string : null;
+    }
     void ApplySavedTheme()
     {
-        var gd = QueryLocal("SELECT v FROM meta WHERE k='graddir'");
-        if (gd.Count > 0 && GradDirs.ContainsKey((string)gd[0]["v"]!)) _gradDir = (string)gd[0]["v"]!;
-        var gf = QueryLocal("SELECT v FROM meta WHERE k='gradform'");
-        if (gf.Count > 0 && GradForms.ContainsKey((string)gf[0]["v"]!)) _gradForm = (string)gf[0]["v"]!;
-        var na = QueryLocal("SELECT v FROM meta WHERE k='navalpha'");
-        if (na.Count > 0 && double.TryParse((string)na[0]["v"]!, out var nav)) { _navAlpha = Math.Clamp(nav, 0, 100); NavAlphaSlider.Value = _navAlpha; NavAlphaVal.Text = $"{(int)_navAlpha}%"; }
+        if (MetaStr("graddir") is string gd && GradDirs.ContainsKey(gd)) _gradDir = gd;
+        if (MetaStr("gradform") is string gf && GradForms.ContainsKey(gf)) _gradForm = gf;
+        if (double.TryParse(MetaStr("navalpha"), out var nav)) { _navAlpha = Math.Clamp(nav, 0, 100); NavAlphaSlider.Value = _navAlpha; NavAlphaVal.Text = $"{(int)_navAlpha}%"; }
         // 自定义背景色恢复（先读再应用主题，启动不覆盖已保存的自定义背景）
-        var bm = QueryLocal("SELECT v FROM meta WHERE k='bgmode'");
-        if (bm.Count > 0 && (string)bm[0]["v"]! is "solid" or "gradient") _bgMode = (string)bm[0]["v"]!;
-        var bs = QueryLocal("SELECT v FROM meta WHERE k='bgstart'");
-        if (bs.Count > 0 && TryParseHex((string)bs[0]["v"]!, out var bsh)) _bgStart = bsh;
-        var be = QueryLocal("SELECT v FROM meta WHERE k='bgend'");
-        if (be.Count > 0 && TryParseHex((string)be[0]["v"]!, out var beh)) _bgEnd = beh;
-        var m = QueryLocal("SELECT v FROM meta WHERE k='theme'");
-        if (m.Count > 0 && Themes.ContainsKey((string)m[0]["v"]!)) ApplyTheme((string)m[0]["v"]!, resetBg: false);
+        if (MetaStr("bgmode") is "solid" or "gradient") _bgMode = MetaStr("bgmode")!;
+        if (TryParseHex(MetaStr("bgstart"), out var bsh)) _bgStart = bsh;
+        if (TryParseHex(MetaStr("bgend"), out var beh)) _bgEnd = beh;
+        if (MetaStr("theme") is string th && Themes.ContainsKey(th)) ApplyTheme(th, resetBg: false);
         else { MarkTheme("green"); ApplyGradient(); if (_bgMode != "theme") ApplyCustomBg(); else MarkBg(); }
-        var a = QueryLocal("SELECT v FROM meta WHERE k='alpha'");
-        if (a.Count > 0 && double.TryParse((string)a[0]["v"]!, out var av)) { AlphaSlider.Value = av; SetAlpha(av); }
-        var nd = QueryLocal("SELECT v FROM meta WHERE k='navdivider'");
-        ApplyNavDivider(nd.Count == 0 || (string)nd[0]["v"]! != "0");
-        var mi = QueryLocal("SELECT v FROM meta WHERE k='minimalicon'");
-        ApplyMinimalIcon(mi.Count > 0 && (string)mi[0]["v"]! == "1");
+        if (double.TryParse(MetaStr("alpha"), out var av)) { AlphaSlider.Value = Math.Clamp(av, 30, 100); SetAlpha(av); }
+        ApplyNavDivider(MetaStr("navdivider") != "0");
+        ApplyMinimalIcon(MetaStr("minimalicon") == "1");
     }
     void OnTheme(object sender, RoutedEventArgs e) { if (sender is Button b) ApplyTheme((string)b.Tag); }
     // 导航分割线开关（Han 2026-12-22：设置里可关闭；偏好与主题同存本地 meta 表，默认显示）
@@ -1435,6 +1461,9 @@ public partial class MainWindow : Window
         if (BtnDepreciate != null) BtnDepreciate.IsEnabled = Can("assets", "edit") || Can("assets", "add");
         if (BtnDisposeAsset != null) BtnDisposeAsset.IsEnabled = Can("assets", "edit");
         if (BtnImportStatement != null) BtnImportStatement.IsEnabled = Can("cashier", "add") || Can("cashier", "edit");
+        if (BtnImportVouchers != null) BtnImportVouchers.IsEnabled = Can("vouchers", "add") || Can("vouchers", "edit");
+        if (BtnImportEInvoice != null) BtnImportEInvoice.IsEnabled = Can("invoices", "add") || Can("invoices", "edit");
+        if (BtnGenVouchers != null) BtnGenVouchers.IsEnabled = Can("cashier", "edit") || Can("vouchers", "add");
         if (BtnAddStatement != null) BtnAddStatement.IsEnabled = Can("cashier", "add") || Can("cashier", "edit");
         if (BtnReconcile != null) BtnReconcile.IsEnabled = Can("cashier", "edit");
         if (BtnSaveAux != null) BtnSaveAux.IsEnabled = Can("aux", "add") || Can("aux", "edit");
@@ -2675,25 +2704,55 @@ public partial class MainWindow : Window
         var dlg = new SaveFileDialog { FileName = "银行对账单导入模板.csv", Filter = "CSV 文件 (*.csv)|*.csv" };
         if (dlg.ShowDialog() != true) return;
         System.IO.File.WriteAllText(dlg.FileName, "日期,摘要,收入,支出,余额\r\n2026-01-05,收到货款,10000,0,10000\r\n2026-01-08,支付房租,0,3000,7000\r\n", new UTF8Encoding(true));
-        MessageBox.Show("模板已保存：" + dlg.FileName + "\n按模板填好后点「导入银行对账单」（Excel 文件请先另存为 CSV 再导入）。");
+        MessageBox.Show("模板已保存：" + dlg.FileName + "\n按模板填好后点「导入银行对账单」；各银行导出的 Excel(.xlsx) 流水可直接导入，导入时做列映射即可。");
     }
     async void OnImportStatement(object sender, RoutedEventArgs e)
     {
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
-        var dlg = new OpenFileDialog { Filter = "对账单 (*.csv;*.txt;*.tsv)|*.csv;*.txt;*.tsv|所有文件 (*.*)|*.*" };
+        var dlg = new OpenFileDialog { Filter = "银行流水/对账单 (*.xlsx;*.csv;*.tsv;*.txt)|*.xlsx;*.csv;*.tsv;*.txt|所有文件 (*.*)|*.*" };
         if (dlg.ShowDialog() != true) return;
-        var rows = new List<object>();
-        foreach (var line in System.IO.File.ReadAllLines(dlg.FileName))
+        List<string[]> table;
+        try { table = DataImport.ReadTable(dlg.FileName); }
+        catch (Exception ex) { MessageBox.Show("文件解析失败：" + ex.Message); return; }
+        if (table.Count < 2) { MessageBox.Show("文件里没有数据行（第一行应为表头）"); return; }
+        var header = table[0];
+        var fields = new List<(string, string, bool)> { ("date", "日期", true), ("summary", "摘要", false), ("partner", "对方户名", false),
+            ("income", "收入", false), ("expense", "支出", false), ("amount", "金额（正收入负支出）", false), ("balance", "余额", false) };
+        var synonyms = new Dictionary<string, string[]> { ["date"] = new[] { "交易日期", "日期", "记账日期" },
+            ["summary"] = new[] { "摘要", "交易摘要", "用途", "备注" }, ["partner"] = new[] { "对方户名", "对方名称", "对方账号名称", "对方" },
+            ["income"] = new[] { "收入", "贷方发生额", "贷方金额", "存入" }, ["expense"] = new[] { "支出", "借方发生额", "借方金额", "支取" },
+            ["amount"] = new[] { "交易金额", "发生额", "金额" }, ["balance"] = new[] { "余额", "账户余额" } };
+        var map = ShowColumnMapDialog("导入银行流水 · 列映射", header, fields, synonyms, table.Skip(1).ToList());
+        if (map == null) return;
+        if (map["income"] < 0 && map["expense"] < 0 && map["amount"] < 0)
+        { MessageBox.Show("收入/支出/金额至少对应一列"); return; }
+        var rows = new List<object>(); int bad = 0;
+        for (int i = 1; i < table.Count; i++)
         {
-            var parts = line.Split(line.Contains('\t') ? '\t' : ',').Select(s => s.Trim().Trim('"')).ToArray();
-            if (parts.Length < 5 || !DateTime.TryParse(parts[0], out var dt)) continue;
-            rows.Add(new { date = dt.ToString("yyyy-MM-dd"), summary = parts[1], income = Num(parts[2]), expense = Num(parts[3]), balance = Num(parts[4]) });
+            var r = table[i];
+            string date = DataImport.NormalizeDate(Cell(r, map["date"]));
+            if (date == "") { if (r.Any(c => c.Trim() != "")) bad++; continue; }
+            double inc = DataImport.ParseAmount(Cell(r, map["income"])), exp = DataImport.ParseAmount(Cell(r, map["expense"]));
+            if (map["amount"] >= 0 && inc == 0 && exp == 0)
+            {
+                double amt = DataImport.ParseAmount(Cell(r, map["amount"]));
+                if (amt >= 0) inc = amt; else exp = -amt;
+            }
+            rows.Add(new { date, summary = Cell(r, map["summary"]), income = Math.Abs(inc), expense = Math.Abs(exp),
+                balance = DataImport.ParseAmount(Cell(r, map["balance"])), partner = Cell(r, map["partner"]) });
         }
-        if (rows.Count == 0) { MessageBox.Show("没读到有效行，请按模板格式：日期,摘要,收入,支出,余额（Excel 请另存为 CSV）"); return; }
+        if (rows.Count == 0) { MessageBox.Show("没读到有效行（日期列对应是否正确？）"); return; }
+        await SyncAsync();
         var doc = await ApiPost("/api/cashier/import", new { bookId = book, subjectCode = CashierSubj(), rows });
         if (doc == null) return;
+        int count = doc.Value.GetProperty("count").GetInt32();
+        // 导入后自动对账联动
+        string reconMsg = "";
+        var rec = await ApiPostFull("/api/cashier/reconcile", new Dictionary<string, string> { ["book_id"] = book, ["subject_code"] = CashierSubj(), ["ym"] = _curMonth });
+        if (rec != null && rec.Value.GetProperty("ok").GetBoolean())
+            reconMsg = $"已自动对账：勾对 {rec.Value.GetProperty("matched").GetInt32()} 条，未达对账单 {rec.Value.GetProperty("unmatched_statement").GetInt32()} 条。可用「流水生成凭证」处理未达流水。";
         await SyncAsync();
-        CashierHint.Text = $"对账单已导入 {doc.Value.GetProperty("count").GetInt32()} 条，可点「自动对账」。";
+        CashierHint.Text = $"银行流水已导入 {count} 条" + (bad > 0 ? $"（{bad} 行日期无效已跳过）" : "") + "。" + reconMsg;
         RefreshGrids();
     }
     void OnAddStatement(object sender, RoutedEventArgs e)
@@ -3321,5 +3380,256 @@ public partial class MainWindow : Window
         _customKeys.Clear();
         SaveCustomShortcuts();
         MessageBox.Show("已清除全部自定义快捷键。", "自定义快捷键管理");
+    }
+    // ---------- 数据接口：Excel导入凭证 / 电子发票导入 / 银行流水增强 ----------
+    async Task<JsonElement?> ApiPostFull(string path, object body) // 不吞错误详情（校验报告用）
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("此操作需联网登录服务器（服务器权威校验落库）"); return null; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + path) { Content = JsonContent.Create(body) };
+            req.Headers.Add("X-Token", _token);
+            return JsonDocument.Parse(await (await _http.SendAsync(req)).Content.ReadAsStringAsync()).RootElement;
+        }
+        catch (Exception ex) { MessageBox.Show("操作失败：" + ex.Message); return null; }
+    }
+    Window MkDialog(string title, double width = 640)
+    {
+        return new Window
+        {
+            Title = title, Width = width, SizeToContent = SizeToContent.Height, MaxHeight = 760,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this,
+            ShowInTaskbar = false,
+            Background = Application.Current.Resources["MainBgBrush"] as Brush ?? Brushes.White
+        };
+    }
+    static Border DialogCard(UIElement child) => new Border
+    {
+        Background = Brushes.White, CornerRadius = new CornerRadius(16), Margin = new Thickness(14),
+        Padding = new Thickness(20), Child = child,
+        Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Opacity = 0.12, Color = Colors.Black }
+    };
+    static Button MkDlgBtn(string text, bool primary, Action onClick)
+    {
+        var b = new Button { Content = text, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(16, 9, 16, 9) };
+        if (primary)
+        {
+            b.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#DCFCE7"));
+            b.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#166534"));
+        }
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+    // 列映射弹窗：fields=(键,标签,必填)，返回 键->列号（-1=不导入该列），取消返回 null
+    Dictionary<string, int>? ShowColumnMapDialog(string title, string[] header, List<(string key, string label, bool required)> fields,
+        Dictionary<string, string[]> synonyms, List<string[]> preview)
+    {
+        var auto = DataImport.AutoMap(header, synonyms);
+        var body = new StackPanel();
+        body.Children.Add(new TextBlock { Text = title, FontSize = 17, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 8) });
+        body.Children.Add(new TextBlock { Text = "把文件里的列对应到下面的字段（已按表头自动匹配，可改）。预览前 3 行：\n" +
+            string.Join("\n", preview.Take(3).Select(r => string.Join(" | ", r))), FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) });
+        var combos = new Dictionary<string, ComboBox>();
+        foreach (var (key, label, required) in fields)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+            row.Children.Add(new TextBlock { Text = label + (required ? " *" : ""), Width = 150, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
+            var cb = new ComboBox { Width = 320 };
+            cb.Items.Add("（无此列）");
+            for (int i = 0; i < header.Length; i++) cb.Items.Add($"第{i + 1}列：{header[i]}");
+            cb.SelectedIndex = auto.GetValueOrDefault(key, -1) + 1;
+            combos[key] = cb;
+            row.Children.Add(cb);
+            body.Children.Add(row);
+        }
+        Dictionary<string, int>? result = null;
+        var win = MkDialog(title);
+        var btns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+        btns.Children.Add(MkDlgBtn("确定", true, () =>
+        {
+            result = combos.ToDictionary(kv => kv.Key, kv => kv.Value.SelectedIndex - 1);
+            var missing = fields.Where(f => f.required && result[f.key] < 0).Select(f => f.label).ToList();
+            if (missing.Count > 0) { MessageBox.Show("必填列未对应：" + string.Join("、", missing)); result = null; return; }
+            win.Close();
+        }));
+        btns.Children.Add(MkDlgBtn("取消", false, () => win.Close()));
+        body.Children.Add(btns);
+        win.Content = DialogCard(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        win.ShowDialog();
+        return result;
+    }
+    // 校验报告弹窗：返回 (确认, 是否已审核)
+    (bool ok, bool audited) ShowImportReport(string title, string report, bool auditedOption)
+    {
+        bool ok = false, audited = false;
+        var body = new StackPanel();
+        body.Children.Add(new TextBlock { Text = title, FontSize = 17, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 10) });
+        body.Children.Add(new TextBox { Text = report, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, Height = 340,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontSize = 13 });
+        var chk = new CheckBox { Content = "导入为已审核（不勾为草稿）", Margin = new Thickness(0, 12, 0, 0), FontSize = 14,
+            Visibility = auditedOption ? Visibility.Visible : Visibility.Collapsed };
+        body.Children.Add(chk);
+        var win = MkDialog(title, 700);
+        var btns = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
+        btns.Children.Add(MkDlgBtn("确认导入", true, () => { ok = true; audited = chk.IsChecked == true; win.Close(); }));
+        btns.Children.Add(MkDlgBtn("取消", false, () => win.Close()));
+        body.Children.Add(btns);
+        win.Content = DialogCard(body);
+        win.ShowDialog();
+        return (ok, audited);
+    }
+    static string Cell(string[] row, int idx) => idx >= 0 && idx < row.Length ? row[idx].Trim() : "";
+    void OnVoucherTemplate(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog { FileName = "凭证导入模板.csv", Filter = "CSV 文件（Excel可打开） (*.csv)|*.csv" };
+        if (dlg.ShowDialog() != true) return;
+        System.IO.File.WriteAllText(dlg.FileName,
+            "日期,凭证字,凭证号,摘要,科目编码,借方,贷方,辅助项\r\n" +
+            "2026-01-05,记,1,收到货款,1002,10000,,\r\n" +
+            "2026-01-05,记,1,收到货款,6001,,10000,\r\n" +
+            "2026-01-08,记,2,支付房租,6602,3000,,销售部\r\n" +
+            "2026-01-08,记,2,支付房租,1002,,3000,\r\n" +
+            "说明：同凭证号为一张凭证（凭证号可留空，按日期+摘要自动分组编号）；科目编码必须是账套已有科目；每张凭证借贷必须平衡；辅助项填部门/项目/往来单位名称（可空）。也可用 Excel 打开本模板另存为 .xlsx 再导入。\r\n",
+            new UTF8Encoding(true));
+        MessageBox.Show("模板已保存：" + dlg.FileName + "\n填好后点「Excel导入凭证」选文件导入（.xlsx/.csv 均可）。");
+    }
+    async void OnImportVouchers(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        if (!Can("vouchers", "add") && !Can("vouchers", "edit")) { MessageBox.Show("无凭证新增权限"); return; }
+        var dlg = new OpenFileDialog { Filter = "Excel/CSV 凭证文件 (*.xlsx;*.csv;*.tsv;*.txt)|*.xlsx;*.csv;*.tsv;*.txt|所有文件 (*.*)|*.*" };
+        if (dlg.ShowDialog() != true) return;
+        List<string[]> table;
+        try { table = DataImport.ReadTable(dlg.FileName); }
+        catch (Exception ex) { MessageBox.Show("文件解析失败：" + ex.Message); return; }
+        if (table.Count < 2) { MessageBox.Show("文件里没有数据行（第一行应为表头）"); return; }
+        var header = table[0];
+        var fields = new List<(string, string, bool)> { ("date", "日期", true), ("word", "凭证字", false), ("no", "凭证号", false),
+            ("summary", "摘要", true), ("code", "科目编码", true), ("debit", "借方金额", false), ("credit", "贷方金额", false), ("aux", "辅助项", false) };
+        var synonyms = new Dictionary<string, string[]> { ["date"] = new[] { "日期" }, ["word"] = new[] { "凭证字", "字" },
+            ["no"] = new[] { "凭证号", "号" }, ["summary"] = new[] { "摘要" }, ["code"] = new[] { "科目编码", "科目代码", "编码" },
+            ["debit"] = new[] { "借方" }, ["credit"] = new[] { "贷方" }, ["aux"] = new[] { "辅助" } };
+        var map = ShowColumnMapDialog("Excel导入凭证 · 列映射", header, fields, synonyms, table.Skip(1).ToList());
+        if (map == null) return;
+        if (map["debit"] < 0 && map["credit"] < 0) { MessageBox.Show("借方/贷方至少对应一列"); return; }
+        var subjects = QueryLocal("SELECT code FROM cache_subjects WHERE book_id=$b AND deleted=0", ("$b", book))
+            .Select(r => (string)r["code"]!).ToHashSet();
+        var rows = new List<object>(); var errors = new List<string>();
+        var groups = new Dictionary<string, (double dr, double cr, int n, string desc)>();
+        for (int i = 1; i < table.Count; i++)
+        {
+            var r = table[i]; int line = i + 1;
+            string dateRaw = Cell(r, map["date"]), code = Cell(r, map["code"]), summary = Cell(r, map["summary"]);
+            if (dateRaw == "" && code == "" && summary == "") continue;
+            if (summary.StartsWith("说明")) continue;
+            string date = DataImport.NormalizeDate(dateRaw);
+            double dr = DataImport.ParseAmount(Cell(r, map["debit"])), cr = DataImport.ParseAmount(Cell(r, map["credit"]));
+            if (date == "") errors.Add($"第{line}行：日期无效「{dateRaw}」");
+            if (!subjects.Contains(code)) errors.Add($"第{line}行：科目编码「{code}」不存在（本地缓存）");
+            if (dr > 0 && cr > 0) errors.Add($"第{line}行：借方贷方不能同时有金额");
+            if (dr == 0 && cr == 0) errors.Add($"第{line}行：借贷金额均为 0");
+            string word = Cell(r, map["word"]), no = Cell(r, map["no"]);
+            string key = no != "" ? $"{date}|{word}|{no}" : $"{date}|{word}|{summary}";
+            var g = groups.GetValueOrDefault(key);
+            groups[key] = (g.dr + dr, g.cr + cr, g.n + 1, $"{date} {summary}");
+            rows.Add(new { line, date, word, no, summary, code, debit = dr, credit = cr, aux = Cell(r, map["aux"]) });
+        }
+        foreach (var g in groups.Values)
+        {
+            if (Math.Abs(Math.Round(g.dr, 2) - Math.Round(g.cr, 2)) >= 0.005)
+                errors.Add($"凭证「{g.desc}」借贷不平：借 {g.dr:0.00} ≠ 贷 {g.cr:0.00}");
+            if (g.n < 2) errors.Add($"凭证「{g.desc}」只有 1 行分录");
+        }
+        string report = $"文件：{System.IO.Path.GetFileName(dlg.FileName)}\n共 {rows.Count} 行分录、{groups.Count} 张凭证。\n" +
+            (errors.Count == 0 ? "本地校验通过（服务器还会再校验一遍）。" : $"发现 {errors.Count} 个问题（有错将不导入任何凭证，请修正文件后重试）：\n" + string.Join("\n", errors.Take(50)));
+        var (ok, audited) = ShowImportReport("Excel导入凭证 · 校验报告", report, Can("vouchers", "audit"));
+        if (!ok) return;
+        if (errors.Count > 0) { MessageBox.Show("校验未通过，未导入。请按报告修正文件后重试。"); return; }
+        await SyncAsync();
+        var doc = await ApiPostFull("/api/import/vouchers", new { bookId = book, audited, rows });
+        if (doc == null) return;
+        if (!doc.Value.GetProperty("ok").GetBoolean())
+        {
+            string errs = doc.Value.TryGetProperty("errors", out var es) ? "\n" + string.Join("\n", es.EnumerateArray().Select(x => x.GetString())) : "";
+            MessageBox.Show((doc.Value.TryGetProperty("err", out var er) ? er.GetString() : "导入失败") + errs);
+            return;
+        }
+        await SyncAsync(); RefreshGrids();
+        MessageBox.Show($"导入成功：{doc.Value.GetProperty("vouchers").GetInt32()} 张凭证、{doc.Value.GetProperty("lines").GetInt32()} 行分录（{(audited ? "已审核" : "草稿")}）。");
+    }
+    async void OnImportEInvoices(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        if (!Can("invoices", "add") && !Can("invoices", "edit")) { MessageBox.Show("无发票新增权限"); return; }
+        var dlg = new OpenFileDialog { Multiselect = true, Filter = "电子发票 (*.ofd;*.xml;*.pdf)|*.ofd;*.xml;*.pdf|所有文件 (*.*)|*.*" };
+        if (dlg.ShowDialog() != true) return;
+        var rows = new List<object>(); var lines = new List<string>();
+        foreach (var file in dlg.FileNames)
+        {
+            string name = System.IO.Path.GetFileName(file);
+            DataImport.InvoiceFields? f = null;
+            try { f = DataImport.ParseInvoiceFile(file); } catch (Exception ex) { lines.Add($"✗ {name}：解析失败 {ex.Message}"); continue; }
+            if (f == null) { lines.Add($"✗ {name}：未识别到发票字段（PDF 扫描件无文本层无法提取，请手工登记）"); continue; }
+            rows.Add(new { no = f.No, date = f.Date, seller = f.Seller, buyer = f.Buyer, amount = f.Amount, tax = f.Tax, total = f.Total, source = name });
+            lines.Add($"✓ {name}（{f.Note}）：号码 {f.No} 日期 {f.Date} 销售方 {f.Seller} 购买方 {f.Buyer} 金额 {Money(f.Amount)} 税额 {Money(f.Tax)} 价税合计 {Money(f.Total)}");
+        }
+        if (rows.Count == 0) { MessageBox.Show("没有可导入的发票：\n" + string.Join("\n", lines)); return; }
+        string kindDefault = ComboText(InvKindBox) == "销项" ? "out" : "in";
+        var (ok, _) = ShowImportReport("导入电子发票 · 识别报告",
+            string.Join("\n", lines) + $"\n\n共 {rows.Count} 张可导入，重复号码将自动跳过。类型按本公司是购买方/销售方自动判定，判定不了按当前所选「{ComboText(InvKindBox)}」。PDF 为文本尽力提取，请核对金额。", false);
+        if (!ok) return;
+        await SyncAsync();
+        var doc = await ApiPostFull("/api/import/invoices", new { bookId = book, kindDefault, rows });
+        if (doc == null) return;
+        if (!doc.Value.GetProperty("ok").GetBoolean())
+        { MessageBox.Show(doc.Value.TryGetProperty("err", out var er) ? er.GetString() : "导入失败"); return; }
+        await SyncAsync(); RefreshGrids();
+        var skipped = doc.Value.GetProperty("skipped").EnumerateArray().Select(x => x.GetString()).ToList();
+        var errs = doc.Value.GetProperty("errors").EnumerateArray().Select(x => x.GetString()).ToList();
+        MessageBox.Show($"导入完成：成功 {doc.Value.GetProperty("imported").GetInt32()} 张" +
+            (skipped.Count > 0 ? $"\n重复跳过 {skipped.Count} 张：{string.Join("、", skipped)}" : "") +
+            (errs.Count > 0 ? "\n" + string.Join("\n", errs) : ""));
+    }
+    async void OnGenVouchersFromStatement(object sender, RoutedEventArgs e)
+    {
+        var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
+        if (!Can("cashier", "edit") && !Can("vouchers", "add")) { MessageBox.Show("无出纳编辑/凭证新增权限"); return; }
+        var saved = QueryLocal("SELECT v FROM meta WHERE k='gen_rules'");
+        string rulesText = saved.Count > 0 ? (string)saved[0]["v"]! :
+            "房租=6602\n工资=2211\n货款=6001\n手续费=6603\n利息=6603\n税=2221";
+        bool ok = false, audited = false; string edited = rulesText;
+        var body = new StackPanel();
+        body.Children.Add(new TextBlock { Text = "流水生成凭证 · 规则设置", FontSize = 17, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 0, 8) });
+        body.Children.Add(new TextBlock { Text = $"把本月（{_curMonth}）未达银行流水按关键词批量生成凭证：收入借{ComboText(CashierSubjBox)}贷对方科目，支出反之，生成后流水自动勾对。\n每行一条规则：关键词=科目编码（匹配摘要或对方户名，从上往下先命中先用）。", FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+        var box = new TextBox { Text = rulesText, AcceptsReturn = true, Height = 170, FontSize = 14, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        body.Children.Add(box);
+        var chk = new CheckBox { Content = "生成为已审核（不勾为草稿）", Margin = new Thickness(0, 12, 0, 0), FontSize = 14, IsEnabled = Can("vouchers", "audit") };
+        body.Children.Add(chk);
+        var win = MkDialog("流水生成凭证");
+        var btns = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
+        btns.Children.Add(MkDlgBtn("按规则生成", true, () => { ok = true; audited = chk.IsChecked == true; edited = box.Text; win.Close(); }));
+        btns.Children.Add(MkDlgBtn("取消", false, () => win.Close()));
+        body.Children.Add(btns);
+        win.Content = DialogCard(body);
+        win.ShowDialog();
+        if (!ok) return;
+        ExecLocal("INSERT INTO meta(k,v) VALUES('gen_rules',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", edited));
+        var rules = new List<object>();
+        foreach (var line in edited.Replace("\r", "").Split('\n'))
+        {
+            var p = line.Split('=', '＝');
+            if (p.Length == 2 && p[0].Trim() != "" && p[1].Trim() != "")
+                rules.Add(new { keyword = p[0].Trim(), code = p[1].Trim() });
+        }
+        if (rules.Count == 0) { MessageBox.Show("规则为空，请按「关键词=科目编码」每行一条填写"); return; }
+        await SyncAsync();
+        var doc = await ApiPostFull("/api/cashier/gen-vouchers", new { bookId = book, subjectCode = CashierSubj(), ym = _curMonth, audited, rules });
+        if (doc == null) return;
+        if (!doc.Value.GetProperty("ok").GetBoolean())
+        { MessageBox.Show(doc.Value.TryGetProperty("err", out var er) ? er.GetString() : "生成失败"); return; }
+        await SyncAsync(); RefreshGrids();
+        var skipped = doc.Value.GetProperty("skipped").EnumerateArray().Select(x => x.GetString()).ToList();
+        CashierHint.Text = $"流水生成凭证完成：生成 {doc.Value.GetProperty("created").GetInt32()} 张（{(audited ? "已审核" : "草稿")}），跳过 {skipped.Count} 条（无规则命中）。";
+        MessageBox.Show(CashierHint.Text + (skipped.Count > 0 ? "\n跳过明细：\n" + string.Join("\n", skipped.Take(30)) : ""));
     }
 }
