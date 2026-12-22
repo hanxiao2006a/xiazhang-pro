@@ -4,6 +4,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using Microsoft.Win32;
 using Microsoft.Data.Sqlite;
 
 namespace XiazhangPro.Client;
@@ -16,8 +19,22 @@ public partial class MainWindow : Window
     string _server = "http://127.0.0.1:8866", _token = "", _user = "", _userId = "";
     long _watermark;
     List<string> _voucherIds = new(); // 与凭证表格行顺序对应的凭证 id（审核选中用）
+    // v0.3.3 界面复刻新增状态（仅界面层）
+    string _curMonth = DateTime.Now.ToString("yyyy-MM"), _selBookId = "", _editBookId = "", _bookKey = "", _curPage = "home";
+    int _bookPage = 1;
+    bool _loadingCombo;
+    readonly List<(string, CheckBox)> _assignChecks = new();
 
-    public MainWindow() { InitializeComponent(); InitLocal(); }
+    public MainWindow() { InitializeComponent(); InitLocal(); InitMonths(); ApplySavedTheme(); }
+    string Pw() => PassTextBox.Visibility == Visibility.Visible ? PassTextBox.Text : PassBox.Password;
+    void InitMonths()
+    {
+        _loadingCombo = true;
+        for (int i = -24; i <= 12; i++) MonthCombo.Items.Add(DateTime.Now.AddMonths(i).ToString("yyyy-MM"));
+        MonthCombo.SelectedItem = _curMonth;
+        _loadingCombo = false;
+        BookYMBox.Text = _curMonth;
+    }
     SqliteConnection OpenLocal()
     {
         var c = new SqliteConnection($"Data Source={_dbPath}"); c.Open();
@@ -61,7 +78,11 @@ public partial class MainWindow : Window
         if (s.Count > 0) ServerBox.Text = (string)s[0]["v"]!;
     }
     string Hash(string pw) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("xzpro$" + pw))).ToLowerInvariant();
-    string CurBook() { var b = QueryLocal("SELECT id FROM cache_books WHERE deleted=0 AND enabled=1 LIMIT 1"); return b.Count > 0 ? (string)b[0]["id"]! : ""; }
+    string CurBook()
+    {
+        if (_selBookId != "" && QueryLocal("SELECT id FROM cache_books WHERE id=$id AND deleted=0", ("$id", _selBookId)).Count > 0) return _selBookId;
+        var b = QueryLocal("SELECT id FROM cache_books WHERE deleted=0 AND enabled=1 LIMIT 1"); return b.Count > 0 ? (string)b[0]["id"]! : "";
+    }
 
     async void OnLogin(object sender, RoutedEventArgs e)
     {
@@ -70,7 +91,7 @@ public partial class MainWindow : Window
         ExecLocal("INSERT INTO meta(k,v) VALUES('server',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _server));
         try
         {
-            var resp = await _http.PostAsJsonAsync(_server + "/api/login", new { username = _user, password = PassBox.Password });
+            var resp = await _http.PostAsJsonAsync(_server + "/api/login", new { username = _user, password = Pw() });
             var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
             if (!doc.GetProperty("ok").GetBoolean()) { LoginMsg.Text = doc.GetProperty("err").GetString(); return; }
             _token = doc.GetProperty("token").GetString()!;
@@ -82,7 +103,7 @@ public partial class MainWindow : Window
         {
             // 离线登录：本地缓存账号校验
             var u = QueryLocal("SELECT * FROM cache_users WHERE lower(username)=lower($u) AND deleted=0", ("$u", _user));
-            if (u.Count > 0 && (string?)u[0]["pass_hash"] == Hash(PassBox.Password))
+            if (u.Count > 0 && (string?)u[0]["pass_hash"] == Hash(Pw()))
             { _userId = (string)u[0]["id"]!; EnterMain("离线（本地缓存）"); }
             else LoginMsg.Text = "连不上服务器，且本地无此账号缓存。请先联网登录一次。";
         }
@@ -90,8 +111,12 @@ public partial class MainWindow : Window
     void EnterMain(string mode)
     {
         LoginPanel.Visibility = Visibility.Collapsed; MainPanel.Visibility = Visibility.Visible;
-        WhoText.Text = $"员工号 {_user} · {mode}";
+        var me = QueryLocal("SELECT name, role_id FROM cache_users WHERE lower(username)=lower($u)", ("$u", _user));
+        string nm = me.Count > 0 && (string?)me[0]["name"] is { Length: > 0 } n ? n : _user;
+        string role = me.Count > 0 && (string?)me[0]["role_id"] == "role-admin" ? "管理员" : "员工";
+        WhoText.Text = $"{nm}（{role}）";
         RefreshGrids();
+        ShowPage("home");
     }
     void OnLogout(object sender, RoutedEventArgs e)
     { _token = ""; MainPanel.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible; }
@@ -170,31 +195,168 @@ public partial class MainWindow : Window
     }
     void RefreshGrids()
     {
-        BooksGrid.ItemsSource = QueryLocal("SELECT company AS 公司, tax_no AS 税号, start_ym AS 启用, standard AS 准则, enabled AS 启用状态 FROM cache_books WHERE deleted=0").Select(d => new { 公司 = d["公司"], 税号 = d["税号"], 启用 = d["启用"], 准则 = d["准则"] }).ToList();
-        SubjectsGrid.ItemsSource = QueryLocal("SELECT code AS 编码, name AS 名称, direction AS 方向 FROM cache_subjects WHERE deleted=0 ORDER BY code").Select(d => new { 编码 = d["编码"], 名称 = d["名称"], 方向 = d["方向"] }).ToList();
-        var vrows = QueryLocal("SELECT id, vno AS 凭证号, vdate AS 日期, summary AS 摘要, status AS 状态, maker AS 制单 FROM cache_vouchers WHERE deleted=0 ORDER BY vdate DESC");
+        // 顶栏账套下拉 + hdrSub（照 HTML renderHdr）
+        var books = QueryLocal("SELECT id, company, tax_no, start_ym, standard, enabled FROM cache_books WHERE deleted=0 ORDER BY company");
+        _loadingCombo = true;
+        BookCombo.Items.Clear();
+        foreach (var b in books) BookCombo.Items.Add(new ComboBoxItem { Content = (string?)b["company"] ?? "", Tag = (string)b["id"]! });
+        string cur = CurBook();
+        foreach (ComboBoxItem it in BookCombo.Items) if ((string)it.Tag == cur) BookCombo.SelectedItem = it;
+        if (BookCombo.SelectedItem == null && BookCombo.Items.Count > 0) BookCombo.SelectedIndex = 0;
+        _loadingCombo = false;
+        var curRow = books.FirstOrDefault(b => (string)b["id"]! == cur);
+        int vcount = (int)(long)(QueryLocal("SELECT COUNT(*) AS c FROM cache_vouchers WHERE deleted=0 AND book_id=$b", ("$b", cur))[0]["c"] ?? 0L);
+        HdrSub.Text = curRow != null ? $"{curRow["standard"]} · 凭证 {vcount} 张" : "999+账套 / 员工权限";
+        QSmall0.Text = $"本月 {QueryLocal("SELECT COUNT(*) AS c FROM cache_vouchers WHERE deleted=0 AND book_id=$b AND ym=$m", ("$b", cur), ("$m", _curMonth))[0]["c"]} 张";
+        RefreshHome(cur, curRow);
+        RefreshBooks(books, cur);
+        RefreshAssign();
+        SubjectsGrid.ItemsSource = QueryLocal("SELECT code, name, direction FROM cache_subjects WHERE deleted=0 AND book_id=$b ORDER BY code", ("$b", cur))
+            .Select(d => new { 编码 = d["code"], 名称 = d["name"], 类别 = SubjCat((string?)d["code"] ?? ""), 方向 = d["direction"], 期初余额 = "0.00" }).ToList();
+        SubjectTitle.Text = $"科目表（{(string?)curRow?["standard"] ?? "小企业会计准则"}）";
+        var vrows = QueryLocal("SELECT v.id, v.vno, v.vdate, v.summary, v.status, v.maker, (SELECT COUNT(*) FROM cache_lines l WHERE l.voucher_id=v.id) AS nlines, (SELECT COALESCE(SUM(debit),0) FROM cache_lines l WHERE l.voucher_id=v.id) AS amt FROM cache_vouchers v WHERE v.deleted=0 AND v.book_id=$b ORDER BY v.vdate DESC", ("$b", cur));
         _voucherIds = vrows.Select(d => (string)d["id"]!).ToList();
-        VouchersGrid.ItemsSource = vrows.Select(d => new { 凭证号 = d["凭证号"], 日期 = d["日期"], 摘要 = d["摘要"], 状态 = d["状态"], 制单 = d["制单"] }).ToList();
-        ArapGrid.ItemsSource = QueryLocal("SELECT partner_name AS 往来单位, kind AS 类型, amount AS 金额, settled AS 已核销, due_date AS 到期日 FROM cache_arap WHERE deleted=0 ORDER BY due_date").Select(d => new { 往来单位 = d["往来单位"], 类型 = d["类型"], 金额 = d["金额"], 已核销 = d["已核销"], 到期日 = d["到期日"] }).ToList();
-        InvGrid.ItemsSource = QueryLocal("SELECT kind AS 类型, inv_no AS 发票号, partner_name AS 往来单位, amount AS 金额, tax AS 税额 FROM cache_invoices WHERE deleted=0 ORDER BY inv_date DESC").Select(d => new { 类型 = d["类型"], 发票号 = d["发票号"], 往来单位 = d["往来单位"], 金额 = d["金额"], 税额 = d["税额"] }).ToList();
-        StockGrid.ItemsSource = QueryLocal("SELECT product_name AS 商品, kind AS 类型, qty AS 数量, price AS 单价, mdate AS 日期 FROM cache_stock WHERE deleted=0 ORDER BY mdate DESC").Select(d => new { 商品 = d["商品"], 类型 = d["类型"], 数量 = d["数量"], 单价 = d["单价"], 日期 = d["日期"] }).ToList();
-        PayrollGrid.ItemsSource = QueryLocal("SELECT ym AS 月份, user_name AS 员工, base AS 基本工资, bonus AS 奖金, net AS 实发, status AS 状态 FROM cache_payroll WHERE deleted=0 ORDER BY ym DESC").Select(d => new { 月份 = d["月份"], 员工 = d["员工"], 基本工资 = d["基本工资"], 奖金 = d["奖金"], 实发 = d["实发"], 状态 = d["状态"] }).ToList();
-        UsersGrid.ItemsSource = QueryLocal("SELECT username AS 员工号, name AS 姓名, role_id AS 角色, enabled AS 启用 FROM cache_users WHERE deleted=0").Select(d => new { 员工号 = d["员工号"], 姓名 = d["姓名"], 角色 = d["角色"], 启用 = d["启用"] }).ToList();
+        VouchersGrid.ItemsSource = vrows.Select(d => new { 日期 = d["vdate"], 字号 = d["vno"], 摘要 = d["summary"], 分录 = d["nlines"] + " 行", 金额 = Money(d["amt"]), 状态 = (string?)d["status"] == "audited" ? "已审核" : "草稿", 制单 = d["maker"] }).ToList();
+        ArapGrid.ItemsSource = QueryLocal("SELECT partner_name, kind, amount, settled, due_date FROM cache_arap WHERE deleted=0 AND book_id=$b ORDER BY due_date", ("$b", cur))
+            .Select(d => new { 往来单位 = d["partner_name"], 类型 = (string?)d["kind"] == "payable" ? "应付" : "应收", 金额 = Money(d["amount"]), 已核销 = Money(d["settled"]), 到期日 = d["due_date"] }).ToList();
+        InvListTitle.Text = $"发票台账（{_curMonth}）";
+        InvGrid.ItemsSource = QueryLocal("SELECT kind, inv_date, inv_no, partner_name, amount, tax FROM cache_invoices WHERE deleted=0 AND book_id=$b ORDER BY inv_date DESC", ("$b", cur))
+            .Select(d => new { 类型 = (string?)d["kind"] == "in" ? "进项" : "销项", 日期 = d["inv_date"], 号码 = d["inv_no"], 对方 = d["partner_name"], 金额 = Money(d["amount"]), 税额 = Money(d["tax"]) }).ToList();
+        StockGrid.ItemsSource = QueryLocal("SELECT product_name, kind, qty, price, mdate FROM cache_stock WHERE deleted=0 AND book_id=$b ORDER BY mdate DESC", ("$b", cur))
+            .Select(d => new { 商品 = d["product_name"], 类型 = (string?)d["kind"] == "out" ? "出库" : "入库", 数量 = d["qty"], 单价 = Money(d["price"]), 日期 = d["mdate"] }).ToList();
+        PayrollGrid.ItemsSource = QueryLocal("SELECT ym, user_name, base, bonus, net, status FROM cache_payroll WHERE deleted=0 AND book_id=$b ORDER BY ym DESC", ("$b", cur))
+            .Select(d => new { 月份 = d["ym"], 员工 = d["user_name"], 基本工资 = Money(d["base"]), 奖金 = Money(d["bonus"]), 实发 = Money(d["net"]), 状态 = (string?)d["status"] == "audited" ? "已审核" : "草稿" }).ToList();
+        var users = QueryLocal("SELECT username, name, role_id, enabled FROM cache_users WHERE deleted=0 ORDER BY username");
+        UsersTitle.Text = $"新建员工（当前共 {users.Count} 人，可建 10 人以上）";
+        UsersGrid.ItemsSource = users.Select(d => new { 账号 = d["username"], 姓名 = d["name"], 角色 = (string?)d["role_id"] == "role-admin" ? "管理员" : "员工", 权限 = (string?)d["role_id"] == "role-admin" ? "全部" : "记账", 状态 = Convert.ToInt64(d["enabled"] ?? 1L) == 1 ? "启用" : "停用" }).ToList();
+        RefreshBalance(cur);
+        // 设置页
+        var me = QueryLocal("SELECT name, role_id FROM cache_users WHERE lower(username)=lower($u)", ("$u", _user));
+        SettingsAccount.Text = $"当前账号：{(me.Count > 0 ? me[0]["name"] : _user)}（{_user}）· {(me.Count > 0 && (string?)me[0]["role_id"] == "role-admin" ? "管理员" : "员工")}";
+        SettingsServer.Text = $"服务器地址：{_server}（登录页可改）";
+        long pending = (long)(QueryLocal("SELECT COUNT(*) AS c FROM outbox")[0]["c"] ?? 0L);
+        SettingsSync.Text = $"本地待同步变更 {pending} 条。{SyncText.Text}";
     }
-    void OnNewBook(object sender, RoutedEventArgs e)
+    static string Money(object? v) => Convert.ToDouble(v ?? 0).ToString("#,##0.00");
+    static string SubjCat(string code) => code.Length == 0 ? "" : code[0] switch { '1' => "资产", '2' => "负债", '3' => "权益", '4' => "成本", '5' => "损益", _ => "" };
+    double Bal(string cur, string prefix) // 本地缓存分录余额（借-贷），按科目编码前缀
+    {
+        var r = QueryLocal("SELECT COALESCE(SUM(l.debit-l.credit),0) AS s FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND v.ym<=$m AND l.subject_code LIKE $p",
+            ("$b", cur), ("$m", _curMonth), ("$p", prefix + "%"));
+        return Convert.ToDouble(r[0]["s"] ?? 0);
+    }
+    void RefreshHome(string cur, Dictionary<string, object?>? curRow)
+    {
+        IndTitle.Text = $"{_curMonth[..4]}年{int.Parse(_curMonth[5..7])}月财务指标";
+        StatTitle.Text = $"{_curMonth} 经营概览";
+        double cash = Bal(cur, "1001") + Bal(cur, "1002"), ar = Bal(cur, "1122"), inv = Bal(cur, "1405") + Bal(cur, "4001");
+        double fa = Bal(cur, "1601") + Bal(cur, "1602"), ap = -Bal(cur, "2202"), tax = -Bal(cur, "2221");
+        double rev = -Bal(cur, "5"), cost = Bal(cur, "5401") + Bal(cur, "5601") + Bal(cur, "5602") + Bal(cur, "5603");
+        double net = rev - cost;
+        var taxOut = QueryLocal("SELECT COALESCE(SUM(tax),0) AS s FROM cache_invoices WHERE deleted=0 AND book_id=$b AND kind='out'", ("$b", cur));
+        double taxRate = rev != 0 ? Convert.ToDouble(taxOut[0]["s"] ?? 0) / rev * 100 : 0;
+        string[] vals = { Money(cash), Money(ar), Money(inv), Money(fa), Money(ap), rev != 0 ? taxRate.ToString("0.00") + "%" : "--", Money(tax), Money(rev), Money(net), Money(net) };
+        for (int i = 0; i < 10; i++) ((TextBlock)FindName("Ind" + i)).Text = vals[i];
+        double assets = Bal(cur, "1"), liabEq = -Bal(cur, "2") - Bal(cur, "3");
+        Stat0.Text = Money(assets); Stat1.Text = Money(liabEq); Stat2.Text = Money(rev); Stat3.Text = Money(net);
+        if (curRow != null && !CoNameBox.IsKeyboardFocused)
+        {
+            CoNameBox.Text = (string?)curRow["company"] ?? ""; CoYMBox.Text = (string?)curRow["start_ym"] ?? "";
+            CoStdBox.Text = (string?)curRow["standard"] ?? "小企业会计准则";
+        }
+    }
+    void RefreshBooks(List<Dictionary<string, object?>> books, string cur)
+    {
+        BookListTitle.Text = $"账套列表（共 {books.Count} 个）";
+        var list = books.Where(b => _bookKey == "" || ((string?)b["company"] ?? "").Contains(_bookKey) || ((string?)b["tax_no"] ?? "").Contains(_bookKey)).ToList();
+        int pages = Math.Max(1, (int)Math.Ceiling(list.Count / 50.0));
+        if (_bookPage > pages) _bookPage = pages; if (_bookPage < 1) _bookPage = 1;
+        BookPagerText.Text = $"第 {_bookPage} / {pages} 页 · 筛选后 {list.Count} 个账套 · 每页 50";
+        BooksGrid.ItemsSource = list.Skip((_bookPage - 1) * 50).Take(50).Select(b => new
+        {
+            Id = (string)b["id"]!,
+            公司名称 = ((string?)b["company"] ?? "") + ((string)b["id"]! == cur ? "（当前）" : ""),
+            税号 = string.IsNullOrEmpty((string?)b["tax_no"]) ? "-" : b["tax_no"],
+            启用 = b["start_ym"], 准则 = b["standard"],
+            负责员工 = AssignNames((string)b["id"]!),
+            状态 = Convert.ToInt64(b["enabled"] ?? 1L) == 1 ? "启用" : "停用"
+        }).ToList();
+    }
+    string AssignNames(string bookId)
+    {
+        var m = QueryLocal("SELECT v FROM meta WHERE k=$k", ("$k", "assign_" + bookId));
+        return m.Count > 0 && (string?)m[0]["v"] is { Length: > 0 } v ? v : "-";
+    }
+    void RefreshAssign()
+    {
+        var staff = QueryLocal("SELECT id, username, name, role_id, enabled FROM cache_users WHERE deleted=0 AND lower(username)<>lower($u) ORDER BY username", ("$u", _user));
+        var keep = _assignChecks.Where(c => c.Item2.IsChecked == true).Select(c => c.Item1).ToHashSet();
+        AssignPanel.Children.Clear(); _assignChecks.Clear();
+        if (staff.Count == 0) { AssignPanel.Children.Add(new TextBlock { Text = "暂无员工，先到「员工」页建立", FontSize = 14 }); return; }
+        foreach (var u in staff)
+        {
+            bool en = Convert.ToInt64(u["enabled"] ?? 1L) == 1;
+            var cb = new CheckBox
+            {
+                Content = $"{u["name"]}（{u["username"]}{((string?)u["role_id"] == "role-admin" ? "·管理员" : "")}{(en ? "" : "·已停用")}）",
+                IsEnabled = en, IsChecked = keep.Contains((string)u["id"]!), Margin = new Thickness(0, 0, 14, 6)
+            };
+            _assignChecks.Add(((string)u["id"]!, cb));
+            AssignPanel.Children.Add(cb);
+        }
+    }
+    void RefreshBalance(string cur)
+    {
+        var rows = QueryLocal("SELECT l.subject_code AS code, l.subject_name AS name, SUM(l.debit) AS dr, SUM(l.credit) AS cr FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b GROUP BY l.subject_code, l.subject_name ORDER BY l.subject_code", ("$b", cur));
+        BalanceGrid.ItemsSource = rows.Select(d => new
+        {
+            科目 = $"{d["code"]} {d["name"]}", 类别 = SubjCat((string?)d["code"] ?? ""), 期初余额 = "0.00",
+            本期借方 = Money(d["dr"]), 本期贷方 = Money(d["cr"]), 期末余额 = Money(Convert.ToDouble(d["dr"] ?? 0) - Convert.ToDouble(d["cr"] ?? 0))
+        }).ToList();
+    }
+    async void OnNewBook(object sender, RoutedEventArgs e)
     {
         var name = BookNameBox.Text.Trim(); if (name == "") { MessageBox.Show("请输入公司名称"); return; }
-        var id = Guid.NewGuid().ToString("N");
-        ExecLocal("INSERT INTO cache_books(id,company,tax_no,start_ym,standard,enabled,version,deleted) VALUES($id,$c,'',$ym,'小企业会计准则',1,1,0)", ("$id", id), ("$c", name), ("$ym", DateTime.Now.ToString("yyyy-MM")));
-        QueueChange("books", new() { ["id"] = id, ["company"] = name, ["tax_no"] = "", ["start_ym"] = DateTime.Now.ToString("yyyy-MM"), ["standard"] = "小企业会计准则", ["enabled"] = "1" });
+        string tax = BookTaxBox.Text.Trim(), ym = BookYMBox.Text.Trim() is { Length: 7 } y ? y : _curMonth, std = BookStdBox.Text.Trim();
+        string id = _editBookId != "" ? _editBookId : Guid.NewGuid().ToString("N");
+        if (_editBookId != "")
+            ExecLocal("UPDATE cache_books SET company=$c, tax_no=$t, start_ym=$ym, standard=$s WHERE id=$id", ("$c", name), ("$t", tax), ("$ym", ym), ("$s", std), ("$id", id));
+        else
+            ExecLocal("INSERT INTO cache_books(id,company,tax_no,start_ym,standard,enabled,version,deleted) VALUES($id,$c,$t,$ym,$s,1,1,0)", ("$id", id), ("$c", name), ("$t", tax), ("$ym", ym), ("$s", std));
+        QueueChange("books", new() { ["id"] = id, ["company"] = name, ["tax_no"] = tax, ["start_ym"] = ym, ["standard"] = std, ["enabled"] = "1" });
+        // 分配员工（服务器 /api/books/assign，需联网；本机记录负责员工名用于列表显示）
+        var picked = _assignChecks.Where(c => c.Item2.IsChecked == true).Select(c => c.Item1).ToList();
+        var names = picked.Count == 0 ? new List<Dictionary<string, object?>>()
+            : QueryLocal("SELECT name FROM cache_users WHERE id IN (" + string.Join(",", picked.Select((_, i) => "$p" + i)) + ")",
+                picked.Select((v, i) => ("$p" + i, (object?)v)).ToArray());
+        ExecLocal("INSERT INTO meta(k,v) VALUES($k,$v) ON CONFLICT(k) DO UPDATE SET v=$v",
+            ("$k", "assign_" + id), ("$v", string.Join("、", names.Select(n => (string?)n["name"] ?? ""))));
+        if (!string.IsNullOrEmpty(_token))
+        {
+            try
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/books/assign") { Content = JsonContent.Create(new { BookId = id, UserIds = picked }) };
+                req.Headers.Add("X-Token", _token);
+                var r = await _http.SendAsync(req);
+                AssignMsg.Text = r.IsSuccessStatusCode ? "员工分配已同步到服务器。" : "员工分配同步失败（可能无账套管理权限），本机已记录。";
+            }
+            catch { AssignMsg.Text = "员工分配未同步（离线），本机已记录，联网后请重新保存一次。"; }
+        }
+        else AssignMsg.Text = "离线模式：员工分配本机已记录，联网登录后请重新保存一次同步到服务器。";
+        _editBookId = ""; BookFormTitle.Text = "新建账套"; BookSaveBtn.Content = "创建账套"; BookCancelBtn.Visibility = Visibility.Collapsed;
+        _selBookId = id;
         RefreshGrids();
     }
     void OnNewSubject(object sender, RoutedEventArgs e)
     {
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
-        var id = Guid.NewGuid().ToString("N");
-        ExecLocal("INSERT INTO cache_subjects(id,book_id,code,name,direction,version,deleted) VALUES($id,$b,$c,$n,'借',1,0)", ("$id", id), ("$b", book), ("$c", SubjCodeBox.Text.Trim()), ("$n", SubjNameBox.Text.Trim()));
-        QueueChange("subjects", new() { ["id"] = id, ["book_id"] = book, ["code"] = SubjCodeBox.Text.Trim(), ["name"] = SubjNameBox.Text.Trim(), ["direction"] = "借" });
+        string code = SubjCodeBox.Text.Trim(), name = SubjNameBox.Text.Trim(), dir = SubjDirBox.Text.Trim() == "贷" ? "贷" : "借";
+        if (code == "" || name == "") { MessageBox.Show("请输入科目编码和名称"); return; }
+        var exist = QueryLocal("SELECT id FROM cache_subjects WHERE book_id=$b AND code=$c AND deleted=0", ("$b", book), ("$c", code));
+        string id = exist.Count > 0 ? (string)exist[0]["id"]! : Guid.NewGuid().ToString("N");
+        if (exist.Count > 0) ExecLocal("UPDATE cache_subjects SET name=$n, direction=$d WHERE id=$id", ("$n", name), ("$d", dir), ("$id", id));
+        else ExecLocal("INSERT INTO cache_subjects(id,book_id,code,name,direction,version,deleted) VALUES($id,$b,$c,$n,$d,1,0)", ("$id", id), ("$b", book), ("$c", code), ("$n", name), ("$d", dir));
+        QueueChange("subjects", new() { ["id"] = id, ["book_id"] = book, ["code"] = code, ["name"] = name, ["direction"] = dir });
         RefreshGrids();
     }
     void OnNewVoucher(object sender, RoutedEventArgs e)
@@ -202,7 +364,7 @@ public partial class MainWindow : Window
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
         if (!double.TryParse(VAmountBox.Text, out var amt) || amt <= 0) { MessageBox.Show("金额不正确"); return; }
         var id = Guid.NewGuid().ToString("N");
-        var ym = DateTime.Now.ToString("yyyy-MM"); var vno = "记-" + DateTime.Now.ToString("HHmmss");
+        var ym = _curMonth; var vno = "记-" + DateTime.Now.ToString("HHmmss");
         ExecLocal("INSERT INTO cache_vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,deleted) VALUES($id,$b,$ym,$vno,$d,$s,'draft',$m,'',1,0)",
             ("$id", id), ("$b", book), ("$ym", ym), ("$vno", vno), ("$d", DateTime.Now.ToString("yyyy-MM-dd")), ("$s", VSummaryBox.Text.Trim()), ("$m", _user));
         var lines = new[]
@@ -289,14 +451,14 @@ public partial class MainWindow : Window
         double.TryParse(PayBaseBox.Text, out var b); double.TryParse(PayBonusBox.Text, out var bo); double.TryParse(PayTaxBox.Text, out var tax); double.TryParse(PaySocialBox.Text, out var soc);
         var net = b + bo - tax - soc; var id = Guid.NewGuid().ToString("N");
         ExecLocal("INSERT INTO cache_payroll(id,book_id,ym,user_id,user_name,base,bonus,deduct,tax,social,net,status,version,deleted) VALUES($id,$bk,$ym,'',$n,$b,$bo,0,$t,$s,$net,'draft',1,0)",
-            ("$id", id), ("$bk", book), ("$ym", DateTime.Now.ToString("yyyy-MM")), ("$n", PayNameBox.Text.Trim()), ("$b", b), ("$bo", bo), ("$t", tax), ("$s", soc), ("$net", net));
-        QueueChange("payroll", new() { ["id"] = id, ["book_id"] = book, ["ym"] = DateTime.Now.ToString("yyyy-MM"), ["user_id"] = "", ["user_name"] = PayNameBox.Text.Trim(), ["base"] = b.ToString(), ["bonus"] = bo.ToString(), ["deduct"] = "0", ["tax"] = tax.ToString(), ["social"] = soc.ToString(), ["net"] = net.ToString(), ["status"] = "draft" });
+            ("$id", id), ("$bk", book), ("$ym", _curMonth), ("$n", PayNameBox.Text.Trim()), ("$b", b), ("$bo", bo), ("$t", tax), ("$s", soc), ("$net", net));
+        QueueChange("payroll", new() { ["id"] = id, ["book_id"] = book, ["ym"] = _curMonth, ["user_id"] = "", ["user_name"] = PayNameBox.Text.Trim(), ["base"] = b.ToString(), ["bonus"] = bo.ToString(), ["deduct"] = "0", ["tax"] = tax.ToString(), ["social"] = soc.ToString(), ["net"] = net.ToString(), ["status"] = "draft" });
         RefreshGrids();
     }
     async void OnCreateUser(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrEmpty(_token)) { MessageBox.Show("新建员工需联网（管理员操作）"); return; }
-        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create") { Content = JsonContent.Create(new { username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim(), password = NewPassBox.Text.Trim(), role_id = "" }) };
+        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create") { Content = JsonContent.Create(new { username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim(), password = NewPassBox.Text.Trim(), role_id = NewRoleBox.Text.Trim() == "管理员" ? "role-admin" : "role-employee" }) };
         req.Headers.Add("X-Token", _token);
         var r = await _http.SendAsync(req);
         string msg;
@@ -316,4 +478,240 @@ public partial class MainWindow : Window
         catch { msg = r.IsSuccessStatusCode ? "服务器备份完成" : "备份失败（服务器错误）"; }
         MessageBox.Show(msg);
     }
+
+    // ---------- v0.3.3 界面复刻：导航与页面 ----------
+    static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll" };
+    FrameworkElement PageEl(string key) => (FrameworkElement)FindName("Page" + char.ToUpper(key[0]) + key[1..]);
+    void ShowPage(string key)
+    {
+        _curPage = key;
+        foreach (var k in PageKeys) PageEl(k).Visibility = k == key ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var child in NavPanel.Children)
+            if (child is RadioButton rb) rb.IsChecked = (string)rb.Tag == key;
+        if (key == "logs") OnRefreshLogs(this, new RoutedEventArgs());
+    }
+    void OnNav(object sender, RoutedEventArgs e) { if (sender is RadioButton rb) ShowPage((string)rb.Tag); }
+    void OnQCard(object sender, RoutedEventArgs e) { if (sender is Button b) ShowPage((string)b.Tag); }
+    void OnBigPlus(object sender, RoutedEventArgs e) => ShowPage("voucher");
+    void OnGoArap(object sender, RoutedEventArgs e) => ShowPage("arap");
+    void OnGoStock(object sender, RoutedEventArgs e) => ShowPage("stock");
+    void OnGoPayroll(object sender, RoutedEventArgs e) => ShowPage("payroll");
+    void OnGoBookset(object sender, RoutedEventArgs e) => ShowPage("bookset");
+    void OnGoSettings(object sender, RoutedEventArgs e) => ShowPage("settings");
+    void OnGoTheme(object sender, RoutedEventArgs e) => ShowPage("theme");
+    void OnGoHelp(object sender, RoutedEventArgs e) => ShowPage("help");
+    void OnNotYet(object sender, RoutedEventArgs e) => MessageBox.Show("专业版暂无此功能，后续版本开放。", "夏种财务专业版");
+    void OnContact(object sender, RoutedEventArgs e) { Clipboard.SetText("710013903"); MessageBox.Show("作者 QQ 710013903 已复制。", "联系作者"); }
+    void OnTogglePw(object sender, RoutedEventArgs e)
+    {
+        if (PassTextBox.Visibility == Visibility.Visible)
+        { PassBox.Password = PassTextBox.Text; PassTextBox.Visibility = Visibility.Collapsed; PassBox.Visibility = Visibility.Visible; PwToggleBtn.Content = "显示"; }
+        else
+        { PassTextBox.Text = PassBox.Password; PassBox.Visibility = Visibility.Collapsed; PassTextBox.Visibility = Visibility.Visible; PwToggleBtn.Content = "隐藏"; }
+    }
+    void OnBookChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingCombo) return;
+        if (BookCombo.SelectedItem is ComboBoxItem it) { _selBookId = (string)it.Tag; RefreshGrids(); }
+    }
+    void OnMonthChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingCombo) return;
+        if (MonthCombo.SelectedItem is string m) { _curMonth = m; RefreshGrids(); }
+    }
+    void OnBookSearch(object sender, TextChangedEventArgs e) { _bookKey = BookKeyBox.Text.Trim(); _bookPage = 1; RefreshGrids(); }
+    void OnBookPrev(object sender, RoutedEventArgs e) { _bookPage--; RefreshGrids(); }
+    void OnBookNext(object sender, RoutedEventArgs e) { _bookPage++; RefreshGrids(); }
+    void OnEnterBook(object sender, RoutedEventArgs e)
+    { if (sender is Button b) { _selBookId = (string)b.Tag; RefreshGrids(); ShowPage("home"); } }
+    void OnEditBook(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b) return;
+        var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
+        if (rows.Count == 0) return;
+        var r = rows[0]; _editBookId = (string)b.Tag;
+        BookNameBox.Text = (string?)r["company"] ?? ""; BookTaxBox.Text = (string?)r["tax_no"] ?? "";
+        BookYMBox.Text = (string?)r["start_ym"] ?? _curMonth; BookStdBox.Text = (string?)r["standard"] ?? "小企业会计准则";
+        BookFormTitle.Text = "编辑账套"; BookSaveBtn.Content = "保存修改"; BookCancelBtn.Visibility = Visibility.Visible;
+        AssignMsg.Text = "勾选负责此账套的员工后点「保存修改」。";
+    }
+    void OnCancelEditBook(object sender, RoutedEventArgs e)
+    {
+        _editBookId = ""; BookNameBox.Text = ""; BookTaxBox.Text = ""; BookIndBox.Text = "";
+        BookFormTitle.Text = "新建账套"; BookSaveBtn.Content = "创建账套"; BookCancelBtn.Visibility = Visibility.Collapsed;
+    }
+    void OnToggleBook(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b) return;
+        var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
+        if (rows.Count == 0) return;
+        var r = rows[0]; long en = Convert.ToInt64(r["enabled"] ?? 1L) == 1 ? 0 : 1;
+        ExecLocal("UPDATE cache_books SET enabled=$e WHERE id=$id", ("$e", en), ("$id", (string)b.Tag));
+        QueueChange("books", new() { ["id"] = (string)b.Tag, ["company"] = (string?)r["company"] ?? "", ["tax_no"] = (string?)r["tax_no"] ?? "", ["start_ym"] = (string?)r["start_ym"] ?? "", ["standard"] = (string?)r["standard"] ?? "", ["enabled"] = en.ToString() });
+        RefreshGrids();
+    }
+    void OnDeleteBook(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b) return;
+        var rows = QueryLocal("SELECT company FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
+        if (rows.Count == 0) return;
+        if (MessageBox.Show($"确定删除账套「{rows[0]["company"]}」吗？删除将同步到服务器，此操作不可恢复！建议先点「整库备份」。",
+            "删除账套", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        ExecLocal("UPDATE cache_books SET deleted=1 WHERE id=$id", ("$id", (string)b.Tag));
+        QueueChange("books", new() { ["id"] = (string)b.Tag }, deleted: true);
+        if (_selBookId == (string)b.Tag) _selBookId = "";
+        RefreshGrids();
+    }
+    void OnSaveCompany(object sender, RoutedEventArgs e)
+    {
+        string cur = CurBook(); if (cur == "") { MessageBox.Show("请先新建账套"); return; }
+        var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", cur));
+        if (rows.Count == 0) return;
+        string name = CoNameBox.Text.Trim(); if (name == "") { MessageBox.Show("请输入公司名称"); return; }
+        ExecLocal("UPDATE cache_books SET company=$c, start_ym=$ym, standard=$s WHERE id=$id",
+            ("$c", name), ("$ym", CoYMBox.Text.Trim()), ("$s", CoStdBox.Text.Trim()), ("$id", cur));
+        QueueChange("books", new() { ["id"] = cur, ["company"] = name, ["tax_no"] = (string?)rows[0]["tax_no"] ?? "", ["start_ym"] = CoYMBox.Text.Trim(), ["standard"] = CoStdBox.Text.Trim(), ["enabled"] = "1" });
+        MessageBox.Show("账套已保存。"); RefreshGrids();
+    }
+    // 整库备份：下载服务器快照 .db
+    async void OnSnapshot(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("整库备份需联网登录"); return; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, _server + "/api/backup/snapshot");
+            req.Headers.Add("X-Token", _token);
+            var r = await _http.SendAsync(req);
+            if (!r.IsSuccessStatusCode) { MessageBox.Show("整库备份失败（可能无备份权限）"); return; }
+            var dlg = new SaveFileDialog { FileName = $"xiazhang-snapshot-{DateTime.Now:yyyyMMdd-HHmmss}.db", Filter = "数据库快照 (*.db)|*.db" };
+            if (dlg.ShowDialog() != true) return;
+            await System.IO.File.WriteAllBytesAsync(dlg.FileName, await r.Content.ReadAsByteArrayAsync());
+            MessageBox.Show("整库备份已保存：" + dlg.FileName);
+        }
+        catch (Exception ex) { MessageBox.Show("整库备份失败：" + ex.Message); }
+    }
+    // 整库恢复：上传快照，重启服务器后接管
+    async void OnRestore(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("整库恢复需联网登录（仅管理员）"); return; }
+        var dlg = new OpenFileDialog { Filter = "数据库快照 (*.db)|*.db" };
+        if (dlg.ShowDialog() != true) return;
+        if (MessageBox.Show("恢复将覆盖服务器现有数据（重启服务器后生效）。确定继续？", "整库恢复",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/backup/restore")
+            { Content = new ByteArrayContent(await System.IO.File.ReadAllBytesAsync(dlg.FileName)) };
+            req.Headers.Add("X-Token", _token);
+            var r = await _http.SendAsync(req);
+            MessageBox.Show(r.IsSuccessStatusCode ? "快照已接收，请重启服务器程序后自动接管。" : "恢复失败（仅管理员可恢复）");
+        }
+        catch (Exception ex) { MessageBox.Show("整库恢复失败：" + ex.Message); }
+    }
+    void ExportCsv(string title, string[] headers, IEnumerable<string[]> rows)
+    {
+        var dlg = new SaveFileDialog { FileName = title + ".csv", Filter = "CSV 文件 (*.csv)|*.csv" };
+        if (dlg.ShowDialog() != true) return;
+        var sb = new StringBuilder();
+        sb.AppendLine(string.Join(",", headers.Select(h => "\"" + h.Replace("\"", "\"\"") + "\"")));
+        foreach (var r in rows) sb.AppendLine(string.Join(",", r.Select(c => "\"" + (c ?? "").Replace("\"", "\"\"") + "\"")));
+        System.IO.File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(true));
+        MessageBox.Show("已导出：" + dlg.FileName);
+    }
+    void OnExportVouchers(object sender, RoutedEventArgs e)
+    {
+        var rows = QueryLocal("SELECT vdate, vno, summary, status, maker FROM cache_vouchers WHERE deleted=0 AND book_id=$b ORDER BY vdate", ("$b", CurBook()));
+        ExportCsv("凭证列表", new[] { "日期", "字号", "摘要", "状态", "制单" },
+            rows.Select(d => new[] { $"{d["vdate"]}", $"{d["vno"]}", $"{d["summary"]}", (string?)d["status"] == "audited" ? "已审核" : "草稿", $"{d["maker"]}" }));
+    }
+    void OnExportInvoices(object sender, RoutedEventArgs e)
+    {
+        var rows = QueryLocal("SELECT kind, inv_date, inv_no, partner_name, amount, tax FROM cache_invoices WHERE deleted=0 AND book_id=$b ORDER BY inv_date", ("$b", CurBook()));
+        ExportCsv("发票台账", new[] { "类型", "日期", "号码", "对方", "金额", "税额" },
+            rows.Select(d => new[] { (string?)d["kind"] == "in" ? "进项" : "销项", $"{d["inv_date"]}", $"{d["inv_no"]}", $"{d["partner_name"]}", $"{d["amount"]}", $"{d["tax"]}" }));
+    }
+    void OnExportBalance(object sender, RoutedEventArgs e)
+    {
+        var rows = QueryLocal("SELECT l.subject_code AS code, l.subject_name AS name, SUM(l.debit) AS dr, SUM(l.credit) AS cr FROM cache_lines l JOIN cache_vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b GROUP BY l.subject_code, l.subject_name ORDER BY l.subject_code", ("$b", CurBook()));
+        ExportCsv("科目余额表", new[] { "科目编码", "科目名称", "类别", "期初余额", "本期借方", "本期贷方", "期末余额" },
+            rows.Select(d => new[] { $"{d["code"]}", $"{d["name"]}", SubjCat((string?)d["code"] ?? ""), "0.00", $"{d["dr"]}", $"{d["cr"]}", $"{Convert.ToDouble(d["dr"] ?? 0) - Convert.ToDouble(d["cr"] ?? 0)}" }));
+    }
+    void OnRefreshBalance(object sender, RoutedEventArgs e) => RefreshBalance(CurBook());
+    async void OnRefreshLogs(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { LogsHint.Text = "离线模式：联网登录后可拉取服务器操作日志。"; return; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, _server + "/api/logs");
+            req.Headers.Add("X-Token", _token);
+            var doc = JsonDocument.Parse(await (await _http.SendAsync(req)).Content.ReadAsStringAsync()).RootElement;
+            if (!doc.GetProperty("ok").GetBoolean()) { LogsHint.Text = "无日志查看权限或拉取失败。"; return; }
+            var logs = doc.GetProperty("logs").EnumerateArray().Select(l => new
+            {
+                时间 = l.TryGetProperty("t", out var t) ? t.GetString() : "",
+                用户 = l.TryGetProperty("username", out var u) ? u.GetString() : "",
+                动作 = l.TryGetProperty("action", out var a) ? a.GetString() : "",
+                详情 = l.TryGetProperty("detail", out var d) ? d.GetString() : ""
+            }).ToList();
+            LogsTitle.Text = $"操作日志（共 {logs.Count} 条，显示最近 500 条）";
+            LogsHint.Text = "服务器操作日志已刷新。";
+            LogsGrid.ItemsSource = logs;
+        }
+        catch (Exception ex) { LogsHint.Text = "拉取日志失败：" + ex.Message; }
+    }
+    async void OnChangePass(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_token)) { CpMsg.Text = "修改密码需联网登录。"; return; }
+        if (CpNewBox.Password.Length < 6) { CpMsg.Text = "新密码至少 6 位。"; return; }
+        if (CpNewBox.Password != CpNew2Box.Password) { CpMsg.Text = "两次新密码不一致。"; return; }
+        var me = QueryLocal("SELECT pass_hash FROM cache_users WHERE lower(username)=lower($u)", ("$u", _user));
+        if (me.Count > 0 && (string?)me[0]["pass_hash"] != Hash(CpOldBox.Password)) { CpMsg.Text = "原密码不正确。"; return; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/password")
+            { Content = JsonContent.Create(new { password = CpNewBox.Password }) };
+            req.Headers.Add("X-Token", _token);
+            var r = await _http.SendAsync(req);
+            CpMsg.Text = r.IsSuccessStatusCode ? "密码修改成功，下次登录用新密码。" : "修改失败（服务器拒绝）。";
+            if (r.IsSuccessStatusCode) await SyncAsync();
+        }
+        catch (Exception ex) { CpMsg.Text = "修改失败：" + ex.Message; }
+    }
+    // 主题（照 HTML THEMES 5 种）
+    static readonly Dictionary<string, (string, string, string, string, string)> Themes = new()
+    {
+        ["green"] = ("#06281C", "#0B4D33", "#22C55E", "#D9F2E3", "#F4FAF6"),
+        ["blue"] = ("#0A1F44", "#1D4ED8", "#38BDF8", "#DBEAFE", "#EFF6FF"),
+        ["purple"] = ("#2E1065", "#7C3AED", "#C084FC", "#EDE9FE", "#F5F3FF"),
+        ["black"] = ("#0F172A", "#334155", "#FBBF24", "#E2E8F0", "#F8FAFC"),
+        ["orange"] = ("#431407", "#C2410C", "#FB923C", "#FFEDD5", "#FFF7ED"),
+    };
+    void ApplyTheme(string id)
+    {
+        if (!Themes.TryGetValue(id, out var t)) return;
+        Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
+        var res = Application.Current.Resources;
+        res["NavBrush"] = new LinearGradientBrush(C(t.Item1), C(t.Item2), 90);
+        res["LoginBgBrush"] = new LinearGradientBrush(C(t.Item1), C(t.Item2), 65);
+        res["AccentBrush"] = new SolidColorBrush(C(t.Item3));
+        res["MainBgBrush"] = new LinearGradientBrush(C(t.Item4), C(t.Item5), 65);
+        ExecLocal("INSERT INTO meta(k,v) VALUES('theme',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", id));
+    }
+    void ApplySavedTheme()
+    {
+        var m = QueryLocal("SELECT v FROM meta WHERE k='theme'");
+        if (m.Count > 0) ApplyTheme((string)m[0]["v"]!);
+        var a = QueryLocal("SELECT v FROM meta WHERE k='alpha'");
+        if (a.Count > 0 && double.TryParse((string)a[0]["v"]!, out var av)) { AlphaSlider.Value = av; SetAlpha(av); }
+    }
+    void OnTheme(object sender, RoutedEventArgs e) { if (sender is Button b) ApplyTheme((string)b.Tag); }
+    void SetAlpha(double v)
+    {
+        byte alpha = (byte)Math.Round(255 * Math.Clamp(v, 30, 100) / 100);
+        Application.Current.Resources["CardBg"] = new SolidColorBrush(Color.FromArgb(alpha, 255, 255, 255));
+        AlphaVal.Text = $"{(int)v}%";
+        ExecLocal("INSERT INTO meta(k,v) VALUES('alpha',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", ((int)v).ToString()));
+    }
+    void OnAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetAlpha(e.NewValue); }
+    void OnAlphaReset(object sender, RoutedEventArgs e) { AlphaSlider.Value = 100; SetAlpha(100); }
 }
