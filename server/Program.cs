@@ -84,7 +84,23 @@ CREATE TABLE IF NOT EXISTS user_perms(user_id TEXT, module TEXT, action TEXT, PR
 CREATE TABLE IF NOT EXISTS chat_messages(id TEXT PRIMARY KEY, sender TEXT, sender_name TEXT, text TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS chat_files(id TEXT PRIMARY KEY, sender TEXT, sender_name TEXT, name TEXT, size INTEGER, stored TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT DEFAULT 'draft', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fixed_assets(id TEXT PRIMARY KEY, book_id TEXT, code TEXT, name TEXT, category TEXT, original REAL DEFAULT 0, residual_rate REAL DEFAULT 0.05, years REAL DEFAULT 5, method TEXT DEFAULT '年限平均法', start_ym TEXT, dept TEXT, status TEXT DEFAULT '在用', accum_dep REAL DEFAULT 0, disposed_ym TEXT, disposal_income REAL DEFAULT 0, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS asset_depr(id TEXT PRIMARY KEY, book_id TEXT, asset_id TEXT, ym TEXT, amount REAL DEFAULT 0, voucher_id TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS bank_statements(id TEXT PRIMARY KEY, book_id TEXT, subject_code TEXT, entry_date TEXT, summary TEXT, income REAL DEFAULT 0, expense REAL DEFAULT 0, balance REAL DEFAULT 0, matched INTEGER DEFAULT 0, matched_line_id TEXT, source TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS aux_items(id TEXT PRIMARY KEY, book_id TEXT, category TEXT, code TEXT, name TEXT, version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 """);
+// v0.3.6 三大板块迁移：科目挂辅助类别、凭证分录辅助项（旧库自动补列，旧凭证辅助为空兼容）
+if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='aux_category'").Count == 0)
+    Exec("ALTER TABLE subjects ADD COLUMN aux_category TEXT DEFAULT ''");
+foreach (var col in new[] { "aux_category", "aux_item_id", "aux_item_name" })
+    if (Query($"SELECT name FROM pragma_table_info('voucher_lines') WHERE name='{col}'").Count == 0)
+        Exec($"ALTER TABLE voucher_lines ADD COLUMN {col} TEXT DEFAULT ''");
+foreach (var m in new[] { "assets", "cashier", "aux" })
+    foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
+        Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
+foreach (var m in new[] { "assets", "cashier", "aux" })
+    foreach (var a in new[] { "view", "add", "edit" })
+        Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-employee',$m,$a)", ("$m", m), ("$a", a));
 // 管理员角色与权限（全新库种子；旧库已存在则不重复建）
 if (Query("SELECT id FROM roles WHERE id='role-admin'").Count == 0)
     Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES('role-admin','系统管理员',$t,'system')", ("$t", Now()));
@@ -107,7 +123,7 @@ void Log(string user, string action, string detail = "") => Exec("INSERT INTO lo
 Exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER)");
 if (Query("SELECT v FROM meta WHERE k='seq'").Count == 0)
 {
-    var mx = Query("SELECT COALESCE(MAX(version),0) AS v FROM (SELECT version FROM users UNION ALL SELECT version FROM roles UNION ALL SELECT version FROM books UNION ALL SELECT version FROM subjects UNION ALL SELECT version FROM vouchers UNION ALL SELECT version FROM partners UNION ALL SELECT version FROM ar_ap_docs UNION ALL SELECT version FROM settlements UNION ALL SELECT version FROM invoices UNION ALL SELECT version FROM products UNION ALL SELECT version FROM stock_moves UNION ALL SELECT version FROM payroll)");
+    var mx = Query("SELECT COALESCE(MAX(version),0) AS v FROM (SELECT version FROM users UNION ALL SELECT version FROM roles UNION ALL SELECT version FROM books UNION ALL SELECT version FROM subjects UNION ALL SELECT version FROM vouchers UNION ALL SELECT version FROM partners UNION ALL SELECT version FROM ar_ap_docs UNION ALL SELECT version FROM settlements UNION ALL SELECT version FROM invoices UNION ALL SELECT version FROM products UNION ALL SELECT version FROM stock_moves UNION ALL SELECT version FROM payroll UNION ALL SELECT version FROM fixed_assets UNION ALL SELECT version FROM asset_depr UNION ALL SELECT version FROM bank_statements UNION ALL SELECT version FROM aux_items)");
     Exec("INSERT INTO meta(k,v) VALUES('seq',$v)", ("$v", mx[0]["v"]));
 }
 long NextSeq()
@@ -200,7 +216,7 @@ object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 hecunzhen 或 admin 登录。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.4" }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.6" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
     var body = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
@@ -218,7 +234,7 @@ app.MapPost("/api/login", async (HttpRequest req) =>
 app.MapPost("/api/logout", (HttpRequest req) => { Exec("DELETE FROM sessions WHERE token=$t", ("$t", req.Headers["X-Token"].FirstOrDefault() ?? "")); return Results.Json(new { ok = true }); });
 
 // 通用 CRUD（带版本与软删，供同步）
-string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "payroll", "periods" };
+string[] Tables = { "users", "roles", "books", "subjects", "vouchers", "partners", "ar_ap_docs", "settlements", "invoices", "products", "stock_moves", "payroll", "periods", "fixed_assets", "asset_depr", "bank_statements", "aux_items" };
 app.MapGet("/api/sync/pull", (HttpRequest req) =>
 {
     var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
@@ -246,7 +262,7 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
         foreach (var ch in body.Changes)
         {
             if (!Tables.Contains(ch.Table)) continue;
-            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : ch.Table == "invoices" ? "invoices" : ch.Table == "products" || ch.Table == "stock_moves" ? "inventory" : ch.Table == "payroll" ? "payroll" : ch.Table == "periods" ? "close" : "ar_ap";
+            var module = ch.Table == "users" ? "users" : ch.Table == "roles" ? "roles" : ch.Table == "books" ? "books" : ch.Table == "subjects" ? "subjects" : ch.Table == "vouchers" ? "vouchers" : ch.Table == "invoices" ? "invoices" : ch.Table == "products" || ch.Table == "stock_moves" ? "inventory" : ch.Table == "payroll" ? "payroll" : ch.Table == "periods" ? "close" : ch.Table == "fixed_assets" || ch.Table == "asset_depr" ? "assets" : ch.Table == "bank_statements" ? "cashier" : ch.Table == "aux_items" ? "aux" : "ar_ap";
             // 已结账期间凭证不可改删（服务器权威拦截）
             if (ch.Table == "vouchers" && ch.Fields.TryGetValue("book_id", out var pb) && ch.Fields.TryGetValue("ym", out var py) && PeriodLocked(pb, py)) continue;
             var action = ch.Deleted ? "delete" : "edit";
@@ -263,12 +279,13 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
             {
                 Exec("DELETE FROM voucher_lines WHERE voucher_id=$v", ("$v", ch.Fields["id"]));
                 foreach (var ln in ch.Lines)
-                    Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary) VALUES($id,$v,$c,$n,$d,$cr,$s)",
+                    Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$d,$cr,$s,$ac,$ai,$an)",
                         ("$id", ln.GetValueOrDefault("id", Guid.NewGuid().ToString("N"))), ("$v", ch.Fields["id"]),
                         ("$c", ln.GetValueOrDefault("subject_code", "")), ("$n", ln.GetValueOrDefault("subject_name", "")),
                         ("$d", double.TryParse(ln.GetValueOrDefault("debit", "0"), out var dv) ? dv : 0),
                         ("$cr", double.TryParse(ln.GetValueOrDefault("credit", "0"), out var cv) ? cv : 0),
-                        ("$s", ln.GetValueOrDefault("summary", "")));
+                        ("$s", ln.GetValueOrDefault("summary", "")), ("$ac", ln.GetValueOrDefault("aux_category", "")),
+                        ("$ai", ln.GetValueOrDefault("aux_item_id", "")), ("$an", ln.GetValueOrDefault("aux_item_name", "")));
             }
             applied++;
         }
@@ -358,6 +375,7 @@ app.MapPost("/api/users/password", async (HttpRequest req) =>
     var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
     var target = b.GetValueOrDefault("user_id", (string)u["id"]!);
     if (target != (string)u["id"]! && !Can(u, "users", "edit")) return Results.Json(Deny());
+    if (b.GetValueOrDefault("password", "").Length < 6) return Results.Json(new { ok = false, err = "新密码至少 6 位" });
     await writeLock.WaitAsync();
     try
     {
@@ -519,7 +537,7 @@ app.MapGet("/api/users/export", (HttpRequest req) =>
     var users = Query("SELECT id, username, name, pass_hash, role_id, enabled FROM users WHERE deleted=0");
     foreach (var x in users) x["perms"] = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", x["id"]));
     Log((string)u["username"]!, "导出员工数据包", users.Count + " 人");
-    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.4", users });
+    return Results.Json(new { ok = true, app = "夏种财务专业版员工数据包", version = "0.3.6", users });
 });
 app.MapPost("/api/users/import", async (HttpRequest req) =>
 {
@@ -730,6 +748,198 @@ app.MapGet("/api/chat/file", (HttpRequest req) =>
     return Results.File(File.ReadAllBytes(path), "application/octet-stream", (string)f[0]["name"]!);
 });
 
+// ---------- v0.3.6 三大板块：固定资产 / 出纳管理 / 辅助核算 ----------
+double D(object? v) => v == null ? 0 : Convert.ToDouble(v);
+string SubjNameSrv(string book, string code, string fallback)
+{
+    var r = Query("SELECT name FROM subjects WHERE book_id=$b AND code=$c AND deleted=0", ("$b", book), ("$c", code));
+    return r.Count > 0 && (string?)r[0]["name"] is { Length: > 0 } n ? n : fallback;
+}
+string MakeVoucherSrv(Dictionary<string, object?> u, string book, string ym, string summary, bool audited, List<(string code, string name, double dr, double cr)> lines)
+{
+    var id = Guid.NewGuid().ToString("N");
+    var cnt = Query("SELECT COUNT(*) AS c FROM vouchers WHERE deleted=0 AND book_id=$b AND ym=$y", ("$b", book), ("$y", ym));
+    string vno = "记-" + ((long)cnt[0]["c"]! + 1);
+    Exec("INSERT INTO vouchers(id,book_id,ym,vno,vdate,summary,status,maker,checker,version,updated_at,updated_by,deleted) VALUES($id,$b,$y,$vno,$d,$s,$st,$m,$ck,$ver,$t,$m,0)",
+        ("$id", id), ("$b", book), ("$y", ym), ("$vno", vno), ("$d", ym + "-28"), ("$s", summary),
+        ("$st", audited ? "audited" : "draft"), ("$m", u["username"]), ("$ck", audited ? u["username"] : ""), ("$ver", NextSeq()), ("$t", Now()));
+    foreach (var l in lines)
+        Exec("INSERT INTO voucher_lines(id,voucher_id,subject_code,subject_name,debit,credit,summary,aux_category,aux_item_id,aux_item_name) VALUES($id,$v,$c,$n,$d,$cr,$s,'','','')",
+            ("$id", Guid.NewGuid().ToString("N")), ("$v", id), ("$c", l.code), ("$n", l.name), ("$d", l.dr), ("$cr", l.cr), ("$s", summary));
+    return id;
+}
+app.MapPost("/api/assets/depreciate", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "assets", "edit") && !Can(u, "assets", "add")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    string book = b.GetValueOrDefault("book_id", ""), ym = b.GetValueOrDefault("ym", "");
+    bool audited = b.GetValueOrDefault("audited", "1") == "1";
+    if (book == "" || ym.Length != 7) return Results.Json(new { ok = false, err = "缺少账套或月份" });
+    if (PeriodLocked(book, ym)) return Results.Json(new { ok = false, err = ym + " 已结账锁定，不能计提折旧" });
+    await writeLock.WaitAsync();
+    try
+    {
+        var assets = Query("SELECT * FROM fixed_assets WHERE deleted=0 AND book_id=$b AND status='在用' AND start_ym<=$y", ("$b", book), ("$y", ym));
+        double total = 0; int count = 0; var items = new List<object>();
+        foreach (var a in assets)
+        {
+            string aid = (string)a["id"]!;
+            if (Query("SELECT id FROM asset_depr WHERE asset_id=$a AND ym=$y AND deleted=0", ("$a", aid), ("$y", ym)).Count > 0) continue;
+            double original = D(a["original"]), rate = D(a["residual_rate"]), years = D(a["years"]);
+            if (original <= 0 || years <= 0) continue;
+            double monthly = Math.Round(original * (1 - rate) / (years * 12), 2);
+            double accum = D(a["accum_dep"]), cap = Math.Round(original * (1 - rate), 2);
+            if (accum >= cap) continue;
+            if (accum + monthly > cap) monthly = Math.Round(cap - accum, 2);
+            if (monthly <= 0) continue;
+            Exec("INSERT INTO asset_depr(id,book_id,asset_id,ym,amount,voucher_id,version,updated_at,updated_by,deleted) VALUES($id,$b,$a,$y,$amt,'',$ver,$t,$by,0)",
+                ("$id", aid + "|" + ym), ("$b", book), ("$a", aid), ("$y", ym), ("$amt", monthly), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
+            Exec("UPDATE fixed_assets SET accum_dep=$acc, version=$ver, updated_at=$t, updated_by=$by WHERE id=$id",
+                ("$acc", Math.Round(accum + monthly, 2)), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]), ("$id", aid));
+            total += monthly; count++;
+            items.Add(new { asset_id = aid, code = a["code"], name = a["name"], amount = monthly });
+        }
+        string voucherId = "";
+        if (count > 0 && total > 0)
+        {
+            voucherId = MakeVoucherSrv(u, book, ym, ym + " 计提固定资产折旧", audited, new()
+            {
+                ("6602", SubjNameSrv(book, "6602", "管理费用"), Math.Round(total, 2), 0),
+                ("1602", SubjNameSrv(book, "1602", "累计折旧"), 0, Math.Round(total, 2))
+            });
+            Exec("UPDATE asset_depr SET voucher_id=$v WHERE book_id=$b AND ym=$y AND voucher_id=''", ("$v", voucherId), ("$b", book), ("$y", ym));
+        }
+        Log((string)u["username"]!, "计提折旧", $"{ym} {count} 项 合计 {total:0.00}");
+        return Results.Json(new { ok = true, count, total = Math.Round(total, 2), voucher_id = voucherId, items });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/assets/dispose", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "assets", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    string id = b.GetValueOrDefault("id", ""), ym = b.GetValueOrDefault("ym", "");
+    double income = double.TryParse(b.GetValueOrDefault("income", "0"), out var iv) ? iv : 0;
+    bool audited = b.GetValueOrDefault("audited", "1") == "1";
+    var rows = Query("SELECT * FROM fixed_assets WHERE id=$id AND deleted=0", ("$id", id));
+    if (rows.Count == 0) return Results.Json(new { ok = false, err = "资产不存在" });
+    var a = rows[0]; string book = (string)a["book_id"]!;
+    if ((string?)a["status"] == "已处置") return Results.Json(new { ok = false, err = "该资产已处置" });
+    if (ym.Length != 7) return Results.Json(new { ok = false, err = "缺少处置月份" });
+    if (PeriodLocked(book, ym)) return Results.Json(new { ok = false, err = ym + " 已结账锁定，不能处置" });
+    await writeLock.WaitAsync();
+    try
+    {
+        double original = D(a["original"]), accum = D(a["accum_dep"]);
+        double net = Math.Round(original - accum, 2), gain = Math.Round(income - net, 2);
+        var lines = new List<(string, string, double, double)>();
+        if (income > 0) lines.Add(("1002", SubjNameSrv(book, "1002", "银行存款"), income, 0));
+        if (accum > 0) lines.Add(("1602", SubjNameSrv(book, "1602", "累计折旧"), accum, 0));
+        if (gain < 0) lines.Add(("6711", SubjNameSrv(book, "6711", "营业外支出"), -gain, 0));
+        lines.Add(("1601", SubjNameSrv(book, "1601", "固定资产"), 0, original));
+        if (gain > 0) lines.Add(("6301", SubjNameSrv(book, "6301", "营业外收入"), 0, gain));
+        string voucherId = MakeVoucherSrv(u, book, ym, $"固定资产处置：{a["code"]} {a["name"]}", audited, lines);
+        Exec("UPDATE fixed_assets SET status='已处置', disposed_ym=$y, disposal_income=$inc, version=$ver, updated_at=$t, updated_by=$by WHERE id=$id",
+            ("$y", ym), ("$inc", income), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]), ("$id", id));
+        Log((string)u["username"]!, "资产处置", $"{a["code"]} {a["name"]} 收入 {income:0.00} 净值 {net:0.00}");
+        return Results.Json(new { ok = true, voucher_id = voucherId, net, gain });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapGet("/api/cashier/journal", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "cashier", "view")) return Results.Json(Deny());
+    string book = req.Query["book_id"].FirstOrDefault() ?? "", subj = req.Query["subject_code"].FirstOrDefault() ?? "1002", ym = req.Query["ym"].FirstOrDefault() ?? "";
+    var rows = Query("SELECT l.id AS line_id, v.vdate, v.vno, v.summary, l.debit, l.credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym=$y ORDER BY v.vdate, v.vno",
+        ("$b", book), ("$s", subj), ("$y", ym));
+    return Results.Json(new { ok = true, rows });
+});
+app.MapPost("/api/cashier/import", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "cashier", "add") && !Can(u, "cashier", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<CashierImportBody>();
+    if (b == null || b.BookId == "" || b.Rows == null) return Results.Json(new { ok = false, err = "无对账单数据" });
+    await writeLock.WaitAsync();
+    try
+    {
+        int n = 0;
+        foreach (var r in b.Rows)
+        {
+            Exec("INSERT INTO bank_statements(id,book_id,subject_code,entry_date,summary,income,expense,balance,matched,matched_line_id,source,version,updated_at,updated_by,deleted) VALUES($id,$b,$s,$d,$sum,$inc,$exp,$bal,0,'','导入',$ver,$t,$by,0)",
+                ("$id", Guid.NewGuid().ToString("N")), ("$b", b.BookId), ("$s", b.SubjectCode), ("$d", r.Date), ("$sum", r.Summary),
+                ("$inc", r.Income), ("$exp", r.Expense), ("$bal", r.Balance), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]));
+            n++;
+        }
+        Log((string)u["username"]!, "导入银行对账单", $"{b.SubjectCode} {n} 条");
+        return Results.Json(new { ok = true, count = n });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/cashier/reconcile", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "cashier", "edit")) return Results.Json(Deny());
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    string book = b.GetValueOrDefault("book_id", ""), subj = b.GetValueOrDefault("subject_code", "1002"), ym = b.GetValueOrDefault("ym", "");
+    await writeLock.WaitAsync();
+    try
+    {
+        var stmts = Query("SELECT * FROM bank_statements WHERE deleted=0 AND book_id=$b AND subject_code=$s AND matched=0 AND substr(entry_date,1,7)=$y ORDER BY entry_date",
+            ("$b", book), ("$s", subj), ("$y", ym));
+        var lines = Query("SELECT l.id, v.vdate, l.debit, l.credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym=$y AND l.id NOT IN (SELECT matched_line_id FROM bank_statements WHERE matched=1 AND matched_line_id<>'') ORDER BY v.vdate",
+            ("$b", book), ("$s", subj), ("$y", ym));
+        int matched = 0;
+        foreach (var st in stmts)
+        {
+            double inc = D(st["income"]), exp = D(st["expense"]);
+            var cand = lines.FirstOrDefault(l => (string?)l["vdate"] == (string?)st["entry_date"] && Math.Abs(D(l["debit"]) - inc) < 0.005 && Math.Abs(D(l["credit"]) - exp) < 0.005)
+                    ?? lines.FirstOrDefault(l => Math.Abs(D(l["debit"]) - inc) < 0.005 && Math.Abs(D(l["credit"]) - exp) < 0.005 && (inc > 0 || exp > 0));
+            if (cand == null) continue;
+            Exec("UPDATE bank_statements SET matched=1, matched_line_id=$l, version=$ver, updated_at=$t, updated_by=$by WHERE id=$id",
+                ("$l", cand["id"]), ("$ver", NextSeq()), ("$t", Now()), ("$by", u["username"]), ("$id", st["id"]));
+            lines.Remove(cand); matched++;
+        }
+        Log((string)u["username"]!, "银行自动对账", $"{subj} {ym} 勾对 {matched} 条");
+        return Results.Json(new { ok = true, matched, unmatched_statement = stmts.Count - matched, unmatched_book = lines.Count });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapGet("/api/cashier/reconciliation", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "cashier", "view")) return Results.Json(Deny());
+    string book = req.Query["book_id"].FirstOrDefault() ?? "", subj = req.Query["subject_code"].FirstOrDefault() ?? "1002", ym = req.Query["ym"].FirstOrDefault() ?? "";
+    var subjRow = Query("SELECT direction, COALESCE(opening,0) AS opening FROM subjects WHERE book_id=$b AND code=$s AND deleted=0", ("$b", book), ("$s", subj));
+    double opening = subjRow.Count > 0 ? D(subjRow[0]["opening"]) * ((string?)subjRow[0]["direction"] == "贷" ? -1 : 1) : 0;
+    var sum = Query("SELECT COALESCE(SUM(l.debit-l.credit),0) AS s FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym<=$y",
+        ("$b", book), ("$s", subj), ("$y", ym));
+    double bookBal = Math.Round(opening + D(sum[0]["s"]), 2);
+    var last = Query("SELECT balance FROM bank_statements WHERE deleted=0 AND book_id=$b AND subject_code=$s AND substr(entry_date,1,7)<=$y ORDER BY entry_date DESC, version DESC LIMIT 1",
+        ("$b", book), ("$s", subj), ("$y", ym));
+    double stmtBal = last.Count > 0 ? D(last[0]["balance"]) : 0;
+    var unBook = Query("SELECT v.vdate, v.vno, v.summary, l.debit, l.credit FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND l.subject_code=$s AND v.ym=$y AND l.id NOT IN (SELECT matched_line_id FROM bank_statements WHERE matched=1 AND matched_line_id<>'') ORDER BY v.vdate",
+        ("$b", book), ("$s", subj), ("$y", ym));
+    var unStmt = Query("SELECT entry_date, summary, income, expense, balance FROM bank_statements WHERE deleted=0 AND book_id=$b AND subject_code=$s AND matched=0 AND substr(entry_date,1,7)=$y ORDER BY entry_date",
+        ("$b", book), ("$s", subj), ("$y", ym));
+    double adjBook = Math.Round(bookBal + unStmt.Sum(r => D(r["income"]) - D(r["expense"])), 2);
+    double adjStmt = Math.Round(stmtBal + unBook.Sum(r => D(r["debit"]) - D(r["credit"])), 2);
+    return Results.Json(new { ok = true, book_balance = bookBal, statement_balance = stmtBal, unmatched_book = unBook, unmatched_statement = unStmt, adjusted_book = adjBook, adjusted_statement = adjStmt, balanced = Math.Abs(adjBook - adjStmt) < 0.01 });
+});
+app.MapGet("/api/aux/balance", (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!Can(u, "aux", "view")) return Results.Json(Deny());
+    string book = req.Query["book_id"].FirstOrDefault() ?? "", cat = req.Query["category"].FirstOrDefault() ?? "", ym = req.Query["ym"].FirstOrDefault() ?? "9999-12";
+    var rows = Query("SELECT l.aux_category AS category, l.aux_item_name AS item, l.subject_code, l.subject_name, SUM(l.debit) AS debit, SUM(l.credit) AS credit, SUM(l.debit-l.credit) AS balance FROM voucher_lines l JOIN vouchers v ON v.id=l.voucher_id WHERE v.deleted=0 AND v.book_id=$b AND v.ym<=$y AND l.aux_item_name<>'' AND ($c='' OR l.aux_category=$c) GROUP BY l.aux_category, l.aux_item_name, l.subject_code ORDER BY l.aux_category, l.aux_item_name, l.subject_code",
+        ("$b", book), ("$y", ym), ("$c", cat));
+    return Results.Json(new { ok = true, rows });
+});
+
+
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
 Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
@@ -746,3 +956,5 @@ record PermItem(string Module, string Action);
 record AssignBody(string BookId, List<string>? UserIds);
 record UserPermsBody(string UserId, List<PermItem>? Perms);
 record Change(string Table, Dictionary<string, string> Fields, bool Deleted, List<Dictionary<string, string>>? Lines);
+record CashierImportBody(string BookId, string SubjectCode, List<CashierRow>? Rows);
+record CashierRow(string Date, string Summary, double Income, double Expense, double Balance);
