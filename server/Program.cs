@@ -85,15 +85,12 @@ CREATE TABLE IF NOT EXISTS chat_messages(id TEXT PRIMARY KEY, sender TEXT, sende
 CREATE TABLE IF NOT EXISTS chat_files(id TEXT PRIMARY KEY, sender TEXT, sender_name TEXT, name TEXT, size INTEGER, stored TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS payroll(id TEXT PRIMARY KEY, book_id TEXT, ym TEXT, user_id TEXT, user_name TEXT, base REAL, bonus REAL, deduct REAL, tax REAL, social REAL, net REAL, status TEXT DEFAULT 'draft', version INTEGER DEFAULT 1, updated_at TEXT, updated_by TEXT, deleted INTEGER DEFAULT 0);
 """);
-if (Query("SELECT id FROM users WHERE username='admin'").Count == 0)
-{
+// 管理员角色与权限（全新库种子；旧库已存在则不重复建）
+if (Query("SELECT id FROM roles WHERE id='role-admin'").Count == 0)
     Exec("INSERT INTO roles(id,name,updated_at,updated_by) VALUES('role-admin','系统管理员',$t,'system')", ("$t", Now()));
-    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,updated_at,updated_by) VALUES('u-admin','admin','管理员',$h,'role-admin',$t,'system')",
-        ("$h", Hash("admin123")), ("$t", Now()));
-    foreach (var m in new[] { "books", "subjects", "vouchers", "ledger", "reports", "ar_ap", "invoices", "inventory", "payroll", "users", "roles", "backup", "logs" })
-        foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
-            Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
-}
+foreach (var m in new[] { "books", "subjects", "vouchers", "ledger", "reports", "ar_ap", "invoices", "inventory", "payroll", "users", "roles", "backup", "logs" })
+    foreach (var a in new[] { "view", "add", "edit", "delete", "audit", "print" })
+        Exec("INSERT OR IGNORE INTO role_perms(role_id,module,action) VALUES('role-admin',$m,$a)", ("$m", m), ("$a", a));
 // v0.3.4: subjects 增加期初余额列（旧库自动补列）
 if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='opening'").Count == 0)
     Exec("ALTER TABLE subjects ADD COLUMN opening REAL DEFAULT 0");
@@ -117,6 +114,36 @@ long NextSeq()
 {
     Exec("UPDATE meta SET v=v+1 WHERE k='seq'");
     return (long)Query("SELECT v FROM meta WHERE k='seq'")[0]["v"]!;
+}
+// 初始管理员 hecunzhen（与 HTML 版管理员一致，Han 指定）：全新库种子此账号；
+// 旧库（v0.3.2/v0.3.3）启动迁移时若该账号不存在自动补建为管理员，已存在则不动其密码。
+if (Query("SELECT id FROM users WHERE username='hecunzhen'").Count == 0)
+{
+    Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by) VALUES('u-hecunzhen','hecunzhen','管理员',$h,'role-admin',1,$ver,$t,'system')",
+        ("$h", Hash("nanbate1")), ("$ver", NextSeq()), ("$t", Now()));
+    Log("system", "seed-admin", "初始管理员 hecunzhen 已创建");
+}
+// 原 admin 管理员保留不删（Han 指定）：确保账号存在（不存在则创建为管理员），
+// 并将密码重置为 admin123（哈希存储）；同时确保管理员角色、启用、未删除。
+{
+    var adm = Query("SELECT id, pass_hash FROM users WHERE username='admin'");
+    var admHash = Hash("admin123");
+    if (adm.Count == 0)
+    {
+        Exec("INSERT INTO users(id,username,name,pass_hash,role_id,enabled,version,updated_at,updated_by,deleted) VALUES('u-admin','admin','管理员',$h,'role-admin',1,$ver,$t,'system',0)",
+            ("$h", admHash), ("$ver", NextSeq()), ("$t", Now()));
+        Log("system", "seed-admin", "管理员 admin 已创建（初始密码 admin123）");
+    }
+    else if ((string?)adm[0]["pass_hash"] != admHash)
+    {
+        Exec("UPDATE users SET pass_hash=$h, role_id='role-admin', enabled=1, deleted=0, version=$ver, updated_at=$t, updated_by='system' WHERE username='admin'",
+            ("$h", admHash), ("$ver", NextSeq()), ("$t", Now()));
+        Log("system", "reset-admin", "管理员 admin 密码已重置为初始密码");
+    }
+    else
+    {
+        Exec("UPDATE users SET role_id='role-admin', enabled=1, deleted=0 WHERE username='admin' AND (role_id<>'role-admin' OR enabled<>1 OR deleted<>0)");
+    }
 }
 // 默认员工角色：新建员工默认归入此角色，保证员工能记账同步（管理员可在权限接口细化）
 if (Query("SELECT id FROM roles WHERE id='role-employee'").Count == 0)
@@ -157,7 +184,7 @@ bool PeriodLocked(string bookId, string ym) =>
 object Deny() => new { ok = false, err = "无权限" };
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
-app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 admin 登录。</p></body></html>", "text/html"));
+app.MapGet("/", () => Results.Content("<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:8866（如 http://192.168.1.10:8866），员工号 hecunzhen 或 admin 登录。</p></body></html>", "text/html"));
 app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.3.4" }));
 app.MapPost("/api/login", async (HttpRequest req) =>
 {
@@ -679,7 +706,7 @@ app.MapGet("/api/chat/file", (HttpRequest req) =>
 Console.WriteLine("==================================================");
 Console.WriteLine("夏种财务专业版 服务器端已启动");
 Console.WriteLine("局域网地址: http://<本机IP>:8866  数据文件: " + dbPath);
-Console.WriteLine("初始管理员: admin / admin123（登录后请修改密码）");
+Console.WriteLine("初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请修改密码");
 Console.WriteLine("关闭此窗口即停止服务器。");
 
 Console.WriteLine("==================================================");
