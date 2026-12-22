@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Microsoft.Data.Sqlite;
 
@@ -23,6 +24,7 @@ public partial class MainWindow : Window
     string _curMonth = DateTime.Now.ToString("yyyy-MM"), _selBookId = "", _editBookId = "", _bookKey = "", _curPage = "home";
     int _bookPage = 1;
     bool _loadingCombo;
+    bool _backupPromptShown, _loadingBackupUi, _backingUp; // 缓存数据备份弹窗/设置页状态
     readonly List<(string, CheckBox)> _assignChecks = new();
 
     public MainWindow() { InitializeComponent(); InitLocal(); InitMonths(); ApplySavedTheme(); }
@@ -117,6 +119,7 @@ public partial class MainWindow : Window
         WhoText.Text = $"{nm}（{role}）";
         RefreshGrids();
         ShowPage("home");
+        Dispatcher.BeginInvoke(new Action(MaybeShowCacheBackupPrompt), DispatcherPriority.Background);
     }
     void OnLogout(object sender, RoutedEventArgs e)
     { _token = ""; MainPanel.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible; }
@@ -160,6 +163,7 @@ public partial class MainWindow : Window
             ExecLocal("INSERT INTO meta(k,v) VALUES('watermark',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _watermark.ToString()));
             SyncText.Text = $"已同步 {DateTime.Now:HH:mm:ss}（版本 {_watermark}）";
             RefreshGrids();
+            AutoCacheBackup();
         }
         catch (Exception ex) { SyncText.Text = "同步失败（将离线工作）：" + ex.Message; }
     }
@@ -236,6 +240,7 @@ public partial class MainWindow : Window
         SettingsServer.Text = $"服务器地址：{_server}（登录页可改）";
         long pending = (long)(QueryLocal("SELECT COUNT(*) AS c FROM outbox")[0]["c"] ?? 0L);
         SettingsSync.Text = $"本地待同步变更 {pending} 条。{SyncText.Text}";
+        RefreshCacheBackupUi();
     }
     static string Money(object? v) => Convert.ToDouble(v ?? 0).ToString("#,##0.00");
     static string SubjCat(string code) => code.Length == 0 ? "" : code[0] switch { '1' => "资产", '2' => "负债", '3' => "权益", '4' => "成本", '5' => "损益", _ => "" };
@@ -714,4 +719,170 @@ public partial class MainWindow : Window
     }
     void OnAlpha(object sender, RoutedPropertyChangedEventArgs<double> e) { if (IsLoaded) SetAlpha(e.NewValue); }
     void OnAlphaReset(object sender, RoutedEventArgs e) { AlphaSlider.Value = 100; SetAlpha(100); }
+    // ---------- 缓存数据备份（Han 2026-12-22：登录弹窗提示，可跳过；参照 HTML 版缓存文件设置） ----------
+    // 配置存 %AppData%\XiazhangPro\cache-backup.ini（dir=备份文件夹 / prompt=1提示0不再提示 / last=最近备份时间）
+    static string CacheBackupCfgPath => System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "XiazhangPro", "cache-backup.ini");
+    Dictionary<string, string> LoadCacheBackupCfg()
+    {
+        var d = new Dictionary<string, string>();
+        try
+        {
+            if (System.IO.File.Exists(CacheBackupCfgPath))
+                foreach (var line in System.IO.File.ReadAllLines(CacheBackupCfgPath))
+                { int i = line.IndexOf('='); if (i > 0) d[line[..i].Trim()] = line[(i + 1)..].Trim(); }
+        }
+        catch { }
+        return d;
+    }
+    void SaveCacheBackupCfg(Dictionary<string, string> d)
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(CacheBackupCfgPath)!);
+            System.IO.File.WriteAllLines(CacheBackupCfgPath, d.Select(kv => kv.Key + "=" + kv.Value));
+        }
+        catch { }
+    }
+    string CacheBackupDir() => LoadCacheBackupCfg().TryGetValue("dir", out var v) ? v : "";
+    bool CacheBackupPromptOn() => !LoadCacheBackupCfg().TryGetValue("prompt", out var v) || v != "0";
+
+    // 把本地缓存库一致性快照到备份文件夹（VACUUM INTO，连 WAL 里未落盘的数据一起），保留最近 10 份
+    bool DoCacheBackup(out string msg)
+    {
+        msg = "";
+        if (_backingUp) { msg = "备份进行中"; return false; }
+        string dir = CacheBackupDir();
+        if (string.IsNullOrWhiteSpace(dir)) { msg = "尚未设置备份文件夹"; return false; }
+        _backingUp = true;
+        try
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            string name = $"xiazhang-cache-{DateTime.Now:yyyyMMdd-HHmmss}.db";
+            string dest = System.IO.Path.Combine(dir, name);
+            if (System.IO.File.Exists(dest))
+                dest = System.IO.Path.Combine(dir, $"xiazhang-cache-{DateTime.Now:yyyyMMdd-HHmmss-fff}.db");
+            using (var c = OpenLocal())
+            using (var cmd = c.CreateCommand())
+            { cmd.CommandText = "VACUUM INTO '" + dest.Replace("'", "''") + "'"; cmd.ExecuteNonQuery(); }
+            // 清理旧备份，只删本程序生成的 xiazhang-cache-*.db，保留最近 10 份
+            foreach (var f in System.IO.Directory.GetFiles(dir, "xiazhang-cache-*.db")
+                         .OrderByDescending(f => f).Skip(10))
+                try { System.IO.File.Delete(f); } catch { }
+            var cfg = LoadCacheBackupCfg(); cfg["last"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"); SaveCacheBackupCfg(cfg);
+            msg = dest;
+            return true;
+        }
+        catch (Exception ex) { msg = ex.Message; return false; }
+        finally { _backingUp = false; }
+    }
+    void AutoCacheBackup() // 每次同步成功后自动备份（已设置文件夹才执行，失败不打扰，只在同步状态里提示）
+    {
+        if (string.IsNullOrWhiteSpace(CacheBackupDir())) return;
+        if (!DoCacheBackup(out var msg)) SyncText.Text += $"（缓存自动备份失败：{msg}）";
+        RefreshCacheBackupUi();
+    }
+    bool PickCacheBackupFolder() // 选文件夹 → 保存 → 立即备份一份；取消返回 false
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = "选择缓存数据备份文件夹（建议选网盘同步文件夹，可自动同步到云端）",
+            Multiselect = false
+        };
+        string cur = CacheBackupDir();
+        if (!string.IsNullOrWhiteSpace(cur) && System.IO.Directory.Exists(cur)) dlg.InitialDirectory = cur;
+        if (dlg.ShowDialog() != true) return false;
+        var cfg = LoadCacheBackupCfg();
+        cfg["dir"] = dlg.FolderName; cfg["prompt"] = "0"; // 已设置，不再弹窗
+        SaveCacheBackupCfg(cfg);
+        bool ok = DoCacheBackup(out var msg);
+        MessageBox.Show(ok ? $"缓存数据已备份到：\n{msg}\n\n之后每次同步完成会自动备份一份（保留最近 10 份）。"
+                           : $"备份文件夹已保存：{dlg.FolderName}\n但首次备份失败：{msg}\n请检查文件夹是否可写，之后可在「设置 → 缓存数据备份」里重试。",
+            "缓存数据备份", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshCacheBackupUi();
+        return true;
+    }
+    void MaybeShowCacheBackupPrompt() // 登录进入主界面后：未设置且未永久跳过 → 弹窗（本次运行只弹一次）
+    {
+        if (_backupPromptShown) return;
+        if (!string.IsNullOrWhiteSpace(CacheBackupDir()) || !CacheBackupPromptOn()) return;
+        _backupPromptShown = true;
+        var body = new StackPanel();
+        body.Children.Add(new TextBlock
+        {
+            Text = "缓存数据备份设置", FontSize = 19, FontWeight = FontWeights.Bold,
+            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1E3A8A")), Margin = new Thickness(0, 0, 0, 12)
+        });
+        body.Children.Add(new TextBlock
+        {
+            Text = "本机缓存数据（离线记账、本地账套缓存）可以自动备份到你指定的文件夹，建议选择网盘同步文件夹（如百度网盘、微云的同步目录），备份文件会随网盘自动同步到云端，换电脑或重装也不怕丢。\n\n设置后每次同步完成会自动备份一份（保留最近 10 份）。也可以先跳过，之后在「设置 → 缓存数据备份」里再设置。",
+            FontSize = 14, TextWrapping = TextWrapping.Wrap, LineHeight = 22,
+            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#334155"))
+        });
+        var btns = new WrapPanel { Margin = new Thickness(0, 18, 0, 0) };
+        var win = new Window
+        {
+            Title = "缓存数据备份设置", Width = 540, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this,
+            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
+            Background = Application.Current.Resources["MainBgBrush"] as Brush ?? Brushes.White
+        };
+        Button MkBtn(string text, bool primary, Action onClick)
+        {
+            var b = new Button { Content = text, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(16, 9, 16, 9) };
+            if (primary)
+            {
+                b.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#DCFCE7"));
+                b.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#166534"));
+            }
+            b.Click += (_, _) => onClick();
+            return b;
+        }
+        btns.Children.Add(MkBtn("选择备份文件夹", true, () => { if (PickCacheBackupFolder()) win.Close(); }));
+        btns.Children.Add(MkBtn("已设置，跳过", false, () =>
+        {
+            var cfg = LoadCacheBackupCfg(); cfg["prompt"] = "0"; SaveCacheBackupCfg(cfg); // 永久不再弹窗
+            RefreshCacheBackupUi(); win.Close();
+        }));
+        btns.Children.Add(MkBtn("本次跳过", false, () => win.Close())); // 下次登录再提示
+        body.Children.Add(btns);
+        win.Content = new Border
+        {
+            Background = Brushes.White, CornerRadius = new CornerRadius(16),
+            Margin = new Thickness(14), Padding = new Thickness(20), Child = body,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect
+            { BlurRadius = 12, ShadowDepth = 2, Opacity = 0.12, Color = Colors.Black }
+        };
+        win.ShowDialog();
+    }
+    void RefreshCacheBackupUi() // 设置页「缓存数据备份」卡片刷新
+    {
+        if (CacheBackupInfo == null) return;
+        var cfg = LoadCacheBackupCfg();
+        string dir = cfg.TryGetValue("dir", out var d) ? d : "";
+        string last = cfg.TryGetValue("last", out var l) ? l : "尚未备份";
+        CacheBackupInfo.Text = string.IsNullOrWhiteSpace(dir)
+            ? "尚未设置备份文件夹。设置后每次同步完成会自动把本机缓存数据备份一份到该文件夹（保留最近 10 份），建议选网盘同步文件夹实现自动同步到云端。"
+            : $"备份文件夹：{dir}\n最近备份：{last}（每次同步完成自动备份，保留最近 10 份）";
+        _loadingBackupUi = true;
+        CacheBackupPromptCheck.IsChecked = CacheBackupPromptOn() && string.IsNullOrWhiteSpace(dir);
+        _loadingBackupUi = false;
+    }
+    void OnCacheBackupPick(object sender, RoutedEventArgs e) => PickCacheBackupFolder();
+    void OnCacheBackupNow(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(CacheBackupDir())) { PickCacheBackupFolder(); return; }
+        bool ok = DoCacheBackup(out var msg);
+        MessageBox.Show(ok ? $"缓存数据已备份到：\n{msg}" : $"备份失败：{msg}\n请检查备份文件夹是否可写，或重新选择文件夹。",
+            "缓存数据备份", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshCacheBackupUi();
+    }
+    void OnCacheBackupPromptToggle(object sender, RoutedEventArgs e)
+    {
+        if (_loadingBackupUi) return;
+        var cfg = LoadCacheBackupCfg();
+        cfg["prompt"] = CacheBackupPromptCheck.IsChecked == true ? "1" : "0";
+        SaveCacheBackupCfg(cfg);
+        RefreshCacheBackupUi();
+    }
 }
