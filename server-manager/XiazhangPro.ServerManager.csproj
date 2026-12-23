@@ -7,8 +7,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>XiazhangPro.ServerManager</AssemblyName>
     <RootNamespace>XiazhangPro.ServerManager</RootNamespace>
+      <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="app.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
