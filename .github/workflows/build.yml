@@ -50,7 +50,7 @@ jobs:
             "ep09-v.mp4" = "068dad7a1ef60a36a70306f6ceb0d5c33db68003edeee589674e73b78d995b4f"
             "ep10-h.mp4" = "f52990668064e15b555252edaac03a68f920f3d56b06cbd154f187c673c8e80b"
             "ep10-v.mp4" = "cc49e106b5b5d536cd43b5d860a528e402c2f05778a0f2c801f1ae4d833b40bd"
-            "tutorial-docs.zip" = "8829daf0acd0babf549bd890e53639e9f4c1437c0de29a7d7d5e83d3f2b350ca"
+            "tutorial-docs.zip" = "1b95e9f331cec78105d4ffe43bba25fa800d519c21f1f833a38e9a6cd2a92fb1"
           }
           New-Item -ItemType Directory -Force "tutorial-assets" | Out-Null
           foreach ($name in $expected.Keys) {
