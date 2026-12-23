@@ -5,7 +5,7 @@
 ; 校验 SHA256 后组装到 payload\tutorial，装到 {app}\使用教程（横屏/竖屏/docs/教程图片/文档教程），桌面与开始菜单建「夏种财务使用教程」快捷方式。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.4.5"
+#define MyAppVersion "0.4.6"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
@@ -28,7 +28,8 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 MinVersion=10.0
 UninstallDisplayName=夏种财务专业版 v{#MyAppVersion}
-UninstallDisplayIcon={app}\客户端\XiazhangPro.Client.exe
+UninstallDisplayIcon={app}\app.ico
+SetupIconFile=app.ico
 InfoAfterFile=安装完成说明.txt
 CloseApplications=yes
 UsePreviousAppDir=yes
@@ -62,6 +63,7 @@ Source: "payload\server\*"; DestDir: "{app}\服务器"; Flags: ignoreversion rec
 Source: "payload\client\*"; DestDir: "{app}\客户端"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: client
 Source: "payload\tutorial\*"; DestDir: "{app}\使用教程"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: tutorial
 Source: "payload\XiazhangPro-TrustCert.cer"; DestDir: "{app}"; Flags: ignoreversion
+Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "安装完成说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scripts\服务器管理.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
@@ -71,19 +73,20 @@ Source: "scripts\查本机IP.bat"; DestDir: "{app}"; Flags: ignoreversion; Compo
 Source: "scripts\重置管理员密码.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 Source: "scripts\重置管理员密码.txt"; DestDir: "{app}"; Flags: ignoreversion; Components: server
 
+; 桌面图标定版（Han 2026-12-23 选第5款印章风：夏种财务+XZ 红印）：client/server-manager csproj ApplicationIcon=app.ico，[Setup] SetupIconFile=app.ico，快捷方式 IconFilename={app}\app.ico。
 [Icons]
-Name: "{group}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Components: server
+Name: "{group}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Components: server; IconFilename: "{app}\app.ico"
 Name: "{group}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Components: server
 Name: "{group}\停止服务器"; Filename: "{app}\停止服务器.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\查本机IP"; Filename: "{app}\查本机IP.bat"; WorkingDir: "{app}"; Components: server
 Name: "{group}\重置管理员密码"; Filename: "{app}\重置管理员密码.bat"; WorkingDir: "{app}"; Components: server
-Name: "{group}\夏种财务客户端"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Components: client
+Name: "{group}\夏种财务客户端"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Components: client; IconFilename: "{app}\app.ico"
 Name: "{group}\夏种财务使用教程"; Filename: "{app}\使用教程"; Components: tutorial
 Name: "{group}\使用说明"; Filename: "{app}\使用说明.txt"
 Name: "{group}\卸载夏种财务专业版"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
+Name: "{autodesktop}\夏种财务服务器管理"; Filename: "{app}\服务器\XiazhangPro.ServerManager.exe"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server; IconFilename: "{app}\app.ico"
 Name: "{autodesktop}\启动服务器"; Filename: "{app}\启动服务器.bat"; WorkingDir: "{app}\服务器"; Tasks: desktopicon; Components: server
-Name: "{autodesktop}\夏种财务专业版"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Tasks: desktopicon; Components: client
+Name: "{autodesktop}\夏种财务专业版"; Filename: "{app}\客户端\XiazhangPro.Client.exe"; WorkingDir: "{app}\客户端"; Tasks: desktopicon; Components: client; IconFilename: "{app}\app.ico"
 Name: "{autodesktop}\夏种财务使用教程"; Filename: "{app}\使用教程"; Tasks: desktopicon; Components: tutorial
 
 [Run]
