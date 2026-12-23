@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS approval_records(id TEXT PRIMARY KEY, book_id TEXT, i
 
 CREATE TABLE IF NOT EXISTS device_bindings(id TEXT PRIMARY KEY, device_code TEXT UNIQUE, device_name TEXT DEFAULT '', user_id TEXT, username TEXT, bound_by TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT, deleted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS qr_login_requests(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, poll_hash TEXT, device_id TEXT, user_id TEXT, username TEXT, status TEXT DEFAULT 'pending', created_at TEXT, expires_at TEXT, decided_by TEXT DEFAULT '', decided_at TEXT DEFAULT '', session_token TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS employee_login_links(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, user_id TEXT, username TEXT, status TEXT DEFAULT 'pending', created_at TEXT, expires_at TEXT, created_by TEXT DEFAULT '', used_at TEXT DEFAULT '', device_code TEXT DEFAULT '');
 """);
 // v0.3.6 三大板块迁移：科目挂辅助类别、凭证分录辅助项（旧库自动补列，旧凭证辅助为空兼容）
 if (Query("SELECT name FROM pragma_table_info('subjects') WHERE name='aux_category'").Count == 0)
@@ -354,7 +355,7 @@ double R2(double v) => Math.Round(v, 2);
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.4", port = serverPort }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.5", port = serverPort }));
 
 // ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
 bool IsLoopback(HttpRequest req)
@@ -2253,6 +2254,66 @@ app.MapPost("/api/arap/settle/reverse", async (HttpRequest req) =>
     finally { writeLock.Release(); }
 });
 
+
+// ---------- v0.4.5 员工专属登录二维码/链接：管理员生成，一次性、7 天过期，重生成旧码失效 ----------
+// 员工扫码/打开链接后在客户端「员工链接登录」粘贴链接（或扫码得到链接）免密登录并绑定本机设备；
+// 令牌只存哈希，兑换即作废，全程审计日志。
+app.MapPost("/api/qr/employee-link", async (HttpRequest req) =>
+{
+    var u = Auth(req); if (u == null) return Results.Json(NeedLogin());
+    if (!IsAdmin(u) && !Can(u, "users", "add")) return Results.Json(new { ok = false, err = "仅管理员可生成员工登录二维码" });
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var uid = b.GetValueOrDefault("user_id", "").Trim();
+    var uname = b.GetValueOrDefault("username", "").Trim();
+    var emp = uid != "" ? Query("SELECT * FROM users WHERE id=$id AND deleted=0", ("$id", uid)).FirstOrDefault()
+                        : Query("SELECT * FROM users WHERE lower(username)=lower($u) AND deleted=0", ("$u", uname)).FirstOrDefault();
+    if (emp == null) return Results.Json(new { ok = false, err = "员工账号不存在（请先创建并同步到服务器）" });
+    if ((long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "该员工账号已停用，不能生成登录二维码" });
+    await writeLock.WaitAsync();
+    try
+    {
+        Exec("UPDATE employee_login_links SET status='expired' WHERE user_id=$id AND status='pending'", ("$id", emp["id"]));
+        var token = QrRand(32);
+        var exp = DateTime.UtcNow.AddDays(7);
+        Exec("INSERT INTO employee_login_links(id,token_hash,user_id,username,status,created_at,expires_at,created_by) VALUES($id,$th,$uid,$un,'pending',$t,$e,$by)",
+            ("$id", Guid.NewGuid().ToString("N")), ("$th", QrHash(token)), ("$uid", emp["id"]), ("$un", emp["username"]), ("$t", Now()), ("$e", exp.ToString("o")), ("$by", u["username"]));
+        Log((string)u["username"]!, "生成员工登录二维码", $"{emp["username"]} 专属链接（一次性，7天有效）");
+        return Results.Json(new { ok = true, token, username = emp["username"], name = emp["name"], expires_at = exp.ToString("o") });
+    }
+    finally { writeLock.Release(); }
+});
+app.MapPost("/api/qr/employee-redeem", async (HttpRequest req) =>
+{
+    var b = await req.ReadFromJsonAsync<Dictionary<string, string>>() ?? new();
+    var token = b.GetValueOrDefault("token", "").Trim();
+    if (token == "") return Results.Json(new { ok = false, err = "链接无效" });
+    var link = Query("SELECT * FROM employee_login_links WHERE token_hash=$h", ("$h", QrHash(token))).FirstOrDefault();
+    if (link == null) return Results.Json(new { ok = false, err = "登录链接无效，请联系管理员重新生成" });
+    if ((string)link["status"]! != "pending") return Results.Json(new { ok = false, err = "该登录链接已使用或已失效，请联系管理员重新生成" });
+    if (DateTime.Parse((string)link["expires_at"]!) < DateTime.UtcNow) return Results.Json(new { ok = false, err = "登录链接已过期（7天），请联系管理员重新生成" });
+    var emp = Query("SELECT * FROM users WHERE id=$id AND deleted=0", ("$id", link["user_id"])).FirstOrDefault();
+    if (emp == null || (long)(emp["enabled"] ?? 1L) == 0) return Results.Json(new { ok = false, err = "员工账号已停用" });
+    await writeLock.WaitAsync();
+    try
+    {
+        var cur = Query("SELECT * FROM employee_login_links WHERE id=$id", ("$id", link["id"])).FirstOrDefault()!;
+        if ((string)cur["status"]! != "pending") return Results.Json(new { ok = false, err = "该登录链接已使用，不能重复使用" });
+        var dname = b.GetValueOrDefault("device_name", "").Trim();
+        if (dname == "") dname = (string?)emp["name"] + "的电脑";
+        var deviceCode = QrRand(6).ToUpperInvariant();
+        Exec("INSERT INTO device_bindings(id,device_code,device_name,user_id,username,bound_by,enabled,created_at,updated_at,deleted) VALUES($id,$c,$dn,$uid,$un,'员工链接登录',1,$t,$t,0)",
+            ("$id", Guid.NewGuid().ToString("N")), ("$c", deviceCode), ("$dn", dname), ("$uid", emp["id"]), ("$un", emp["username"]), ("$t", Now()));
+        Exec("UPDATE employee_login_links SET status='used', used_at=$t, device_code=$c WHERE id=$id", ("$t", Now()), ("$c", deviceCode), ("$id", link["id"]));
+        var tok = Guid.NewGuid().ToString("N");
+        Exec("INSERT INTO sessions(token,user_id,expires) VALUES($t,$u,$e)", ("$t", tok), ("$u", emp["id"]), ("$e", DateTime.UtcNow.AddDays(7).ToString("o")));
+        Log((string)emp["username"]!, "员工链接登录", $"{dname} 扫码/链接免密登录并绑定设备");
+        var perms = Query("SELECT module, action FROM user_perms WHERE user_id=$u", ("$u", emp["id"]));
+        if (perms.Count == 0) perms = Query("SELECT module, action FROM role_perms WHERE role_id=$r", ("$r", emp["role_id"]));
+        return Results.Json(new { ok = true, token = tok, device_code = deviceCode, user = new { id = emp["id"], username = emp["username"], name = emp["name"], role_id = emp["role_id"] }, perms });
+    }
+    finally { writeLock.Release(); }
+});
+
 // ---------- 四期：员工/角色权限管理 ----------
 app.MapPost("/api/users/create", async (HttpRequest req) =>
 {
@@ -2263,6 +2324,8 @@ app.MapPost("/api/users/create", async (HttpRequest req) =>
     if (uname == "") return Results.Json(new { ok = false, err = "员工号不能为空" });
     if (Query("SELECT id FROM users WHERE lower(username)=lower($u)", ("$u", uname)).Count > 0)
         return Results.Json(new { ok = false, err = "员工号已存在" });
+    if (Query("SELECT id FROM users WHERE deleted=0").Count >= 200)
+        return Results.Json(new { ok = false, err = "员工已达上限 200 人，不能再新增" });
     var roleId = b.GetValueOrDefault("role_id", "");
     if (string.IsNullOrWhiteSpace(roleId)) roleId = "role-employee"; // 默认普通员工角色，保证能记账同步
     await writeLock.WaitAsync();
