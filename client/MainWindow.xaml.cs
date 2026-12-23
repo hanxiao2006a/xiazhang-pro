@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Microsoft.Data.Sqlite;
@@ -58,9 +59,9 @@ public partial class MainWindow : Window
     DispatcherTimer? _chatTimer;
     string _chatSince = "";
     List<string> _chatFileIds = new();
-    // v0.4.4 权限开关全套：管理员全开；旧员工无 permset:v2 标记默认全开不锁人；设过开关以勾选为准。
+    // v0.4.5 权限开关全套：管理员全开；旧员工无 permset:v2 标记默认全开不锁人；设过开关以勾选为准。
     bool Can(string module, string action) => _isAdmin || _perms.Contains(module + ":" + action) || (module != "users" && !_perms.Contains("permset:v2")); // 员工管理不走旧员工默认全开，防提权
-    // v0.4.4：离线（本地缓存）登录后管理员操作先自动重连服务器（本机 127.0.0.1 优先兜底），
+    // v0.4.5：离线（本地缓存）登录后管理员操作先自动重连服务器（本机 127.0.0.1 优先兜底），
     // 用登录页保留的账号密码静默重新登录拿令牌；连不上返回原因，调用方走本地保存+排队同步，不再以「需联网」拦截。
     async Task<(bool ok, string reason)> EnsureOnlineAsync()
     {
@@ -95,7 +96,7 @@ public partial class MainWindow : Window
         }
         return (false, $"连不上服务器（已试 {string.Join("、", candidates)}）：{lastErr}");
     }
-    // v0.4.4：把员工与专属权限写进本地缓存（列表立即显示、离线可登录、开关立即生效）
+    // v0.4.5：把员工与专属权限写进本地缓存（列表立即显示、离线可登录、开关立即生效）
     void SaveUserLocal(string id, string username, string name, string passHash, string roleId, List<(string m, string a)> perms)
     {
         ExecLocal("INSERT INTO cache_users(id,username,name,pass_hash,role_id,enabled,version,deleted) VALUES($id,$un,$n,$h,$r,1,1,0) ON CONFLICT(id) DO UPDATE SET username=$un,name=$n,pass_hash=$h,role_id=$r,enabled=1,deleted=0",
@@ -388,7 +389,7 @@ public partial class MainWindow : Window
         Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers"); Upsert("ar_ap_docs", "cache_arap"); Upsert("settlements", "cache_settle"); Upsert("invoices", "cache_invoices"); Upsert("products", "cache_products"); Upsert("stock_moves", "cache_stock"); Upsert("payroll", "cache_payroll"); Upsert("periods", "cache_periods"); Upsert("fixed_assets", "cache_assets"); Upsert("asset_depr", "cache_asset_depr"); Upsert("bank_statements", "cache_bank_stmt"); Upsert("aux_items", "cache_aux_items"); Upsert("voucher_templates", "cache_voucher_templates"); Upsert("report_templates", "cache_report_templates"); Upsert("cashflow_adjustments", "cache_cashflow_adjustments"); Upsert("tax_adjustments", "cache_tax_adjustments"); Upsert("stock_docs", "cache_stock_docs"); Upsert("stock_doc_lines", "cache_stock_doc_lines"); Upsert("stocktakes", "cache_stocktakes"); Upsert("stocktake_lines", "cache_stocktake_lines"); Upsert("stock_settings", "cache_stock_settings"); Upsert("payroll_settings", "cache_payroll_settings"); Upsert("payroll_employees", "cache_payroll_employees"); Upsert("budgets", "cache_budgets"); Upsert("contracts", "cache_contracts"); Upsert("contract_plans", "cache_contract_plans"); Upsert("expense_claims", "cache_expense_claims"); Upsert("expense_lines", "cache_expense_lines"); Upsert("approval_flows", "cache_approval_flows"); Upsert("approval_instances", "cache_approval_instances"); Upsert("approval_records", "cache_approval_records");
         if (data.TryGetProperty("user_perms", out var ups))
         {
-            // v0.4.4：离线新建/改权限还没同步成功的员工，拉取不能把本地专属权限冲掉
+            // v0.4.5：离线新建/改权限还没同步成功的员工，拉取不能把本地专属权限冲掉
             var pendingPerms = QueryLocal("SELECT user_id, module, action FROM cache_user_perms WHERE user_id IN (SELECT id FROM cache_users)").ToList();
             var pendingIds = QueryLocal("SELECT payload FROM outbox").Select(r => (string?)r["payload"] ?? "")
                 .Where(p => p.Contains("\"users\"")).ToList();
@@ -499,7 +500,11 @@ public partial class MainWindow : Window
         RefreshStockPayroll(cur); // 补功能第5批：库存单据/余额预警/盘点 + 工资细化
         var users = QueryLocal("SELECT id, username, name, role_id, enabled FROM cache_users WHERE deleted=0 ORDER BY username");
         _userIds = users.Select(d => (string)d["id"]!).ToList();
-        UsersTitle.Text = $"新建员工（当前共 {users.Count} 人，可建 10 人以上）";
+        UsersTitle.Text = $"新建员工（当前共 {users.Count} 人，上限 200 人）";
+        // 设置页员工二维码：员工下拉同步（保留已选）
+        var qrSel = EmpQrUserBox.SelectedItem as string;
+        EmpQrUserBox.ItemsSource = users.Select(d => $"{d["username"]}（{d["name"]}）").ToList();
+        if (qrSel != null && EmpQrUserBox.Items.Contains(qrSel)) EmpQrUserBox.SelectedItem = qrSel;
         UsersGrid.ItemsSource = users.Select(d => new { 账号 = d["username"], 姓名 = d["name"], 角色 = (string?)d["role_id"] == "role-admin" ? "管理员" : "员工", 权限 = (string?)d["role_id"] == "role-admin" ? "全部" : "记账", 状态 = Convert.ToInt64(d["enabled"] ?? 1L) == 1 ? "启用" : "停用" }).ToList();
         RefreshLedger(cur);
         RefreshReports(cur);
@@ -1340,7 +1345,7 @@ public partial class MainWindow : Window
     void OnNewPayroll(object sender, RoutedEventArgs e) => SavePayroll(); // 第5批B：个税累计预扣+社保公积金自动计算保存
     async void OnCreateUser(object sender, RoutedEventArgs e)
     {
-        // v0.4.4 修复：本机/局域网部署新建员工不再被「需联网」拦截——先自动重连服务器直接创建；
+        // v0.4.5 修复：本机/局域网部署新建员工不再被「需联网」拦截——先自动重连服务器直接创建；
         // 真连不上时先在本机建好（可立即在本机登录、权限开关立即生效）并排队，联网同步后其他电脑可登录。
         if (!_isAdmin && !Can("users", "add")) { MessageBox.Show("仅管理员可新建员工（当前账号无员工管理权限）。"); return; }
         string username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim();
@@ -1348,6 +1353,8 @@ public partial class MainWindow : Window
         if (defaultPw) password = "123456";
         string roleId = NewRoleBox.Text.Trim() == "管理员" ? "role-admin" : "role-employee";
         if (username == "") { MessageBox.Show("请先填写员工账号（登录账号），再点「创建员工」。", "新建员工"); NewUserBox.Focus(); return; }
+        if (QueryLocal("SELECT id FROM cache_users WHERE deleted=0").Count >= 200)
+        { MessageBox.Show("员工已达上限 200 人，不能再新增。", "新建员工"); return; }
         if (name == "") name = username;
         if (QueryLocal("SELECT id FROM cache_users WHERE lower(username)=lower($u) AND deleted=0", ("$u", username)).Count > 0)
         { MessageBox.Show($"员工号「{username}」已存在，请换一个账号。", "新建员工"); return; }
@@ -1396,7 +1403,87 @@ public partial class MainWindow : Window
         NewRoleBox.SelectedIndex = 0;
         foreach (var cb in PermChecks()) cb.IsChecked = true; // 新员工默认全开，管理员按需取消勾选
     }
-    // v0.4.4 新增醒目「新增员工」按钮：清空表单并定位到新建表单
+    // v0.4.5 员工专属登录二维码/链接：只在「设置」页生成查看（创建员工不弹窗）
+    byte[]? _empQrPng;
+    async void OnEmpQrGen(object sender, RoutedEventArgs e)
+    {
+        if (!_isAdmin && !Can("users", "add")) { EmpQrMsg.Text = "仅管理员可生成员工登录二维码。"; return; }
+        string sel = EmpQrUserBox.SelectedItem as string ?? "";
+        string uname = sel.Split('（')[0].Trim();
+        if (uname == "") { EmpQrMsg.Text = "请先选择员工。"; return; }
+        var (online, reason) = await EnsureOnlineAsync();
+        if (!online) { EmpQrMsg.Text = "生成二维码需连上服务器：" + reason + "。请确认服务器已启动后重试。"; return; }
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/qr/employee-link")
+            { Content = JsonContent.Create(new { username = uname }) };
+            req.Headers.Add("X-Token", _token);
+            var d = JsonDocument.Parse(await (await _http.SendAsync(req)).Content.ReadAsStringAsync()).RootElement;
+            if (!d.GetProperty("ok").GetBoolean()) { EmpQrMsg.Text = "生成失败：" + (d.TryGetProperty("err", out var er) ? er.GetString() : "服务器拒绝"); return; }
+            string link = _server + "/#emp-login?token=" + d.GetProperty("token").GetString() + "&user=" + Uri.EscapeDataString(uname);
+            EmpQrLinkBox.Text = link;
+            using var gen = new QRCoder.QRCodeGenerator();
+            using var data = gen.CreateQrCode(link, QRCoder.QRCodeGenerator.ECCLevel.M);
+            _empQrPng = new QRCoder.PngByteQRCode(data).GetGraphic(8);
+            var bmp = new BitmapImage();
+            bmp.BeginInit(); bmp.StreamSource = new System.IO.MemoryStream(_empQrPng); bmp.CacheOption = BitmapCacheOption.OnLoad; bmp.EndInit();
+            EmpQrImage.Source = bmp;
+            EmpQrMsg.Text = $"已生成 {d.GetProperty("name").GetString()}（{uname}）专属二维码：一次性、7 天有效，重新生成旧码失效。把图片或链接发给该员工即可。";
+        }
+        catch (Exception ex) { EmpQrMsg.Text = "生成失败：" + ex.Message; }
+    }
+    void OnEmpQrCopy(object sender, RoutedEventArgs e)
+    {
+        if (EmpQrLinkBox.Text.Trim() == "") { EmpQrMsg.Text = "请先生成二维码/链接。"; return; }
+        Clipboard.SetText(EmpQrLinkBox.Text.Trim());
+        EmpQrMsg.Text = "登录链接已复制，可粘贴发给该员工。";
+    }
+    void OnEmpQrSave(object sender, RoutedEventArgs e)
+    {
+        if (_empQrPng == null) { EmpQrMsg.Text = "请先生成二维码。"; return; }
+        var dlg = new SaveFileDialog { Filter = "PNG 图片 (*.png)|*.png", FileName = "员工登录二维码.png" };
+        if (dlg.ShowDialog() == true) { System.IO.File.WriteAllBytes(dlg.FileName, _empQrPng); EmpQrMsg.Text = "二维码图片已保存：" + dlg.FileName; }
+    }
+    // 登录页：粘贴管理员发的员工链接免密登录并绑定本机
+    async void OnEmpLinkLogin(object sender, RoutedEventArgs e)
+    {
+        var box = new TextBox { TextWrapping = TextWrapping.Wrap, Height = 80, Margin = new Thickness(12) };
+        var okBtn = new Button { Content = "登录", Width = 100, Margin = new Thickness(12, 0, 12, 12), IsDefault = true };
+        var panel = new StackPanel();
+        panel.Children.Add(new TextBlock { Text = "粘贴管理员发的员工登录链接（扫码得到的链接也可粘贴）：", Margin = new Thickness(12, 12, 12, 0), TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(box); panel.Children.Add(okBtn);
+        var win = new Window { Title = "员工链接登录", Width = 520, Height = 260, Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = panel };
+        okBtn.Click += (_, _) => win.DialogResult = true;
+        if (win.ShowDialog() != true) return;
+        string link = box.Text.Trim();
+        string token = "", server = ServerBox.Text.Trim().TrimEnd('/');
+        var m = System.Text.RegularExpressions.Regex.Match(link, @"token=([0-9a-fA-F]+)");
+        if (m.Success) token = m.Groups[1].Value;
+        var sm = System.Text.RegularExpressions.Regex.Match(link, @"^(https?://[^/#]+)");
+        if (sm.Success) server = sm.Groups[1].Value;
+        if (token == "") { LoginMsg.Text = "链接里没有找到登录令牌，请粘贴完整链接。"; return; }
+        _server = server; ServerBox.Text = server;
+        try
+        {
+            var resp = await _http.PostAsJsonAsync(_server + "/api/qr/employee-redeem",
+                new { token, device_name = Environment.MachineName });
+            var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
+            if (!doc.GetProperty("ok").GetBoolean()) { LoginMsg.Text = doc.GetProperty("err").GetString(); return; }
+            _token = doc.GetProperty("token").GetString() ?? "";
+            _user = doc.GetProperty("user").GetProperty("username").GetString() ?? "";
+            _userId = doc.GetProperty("user").GetProperty("id").GetString()!;
+            _isAdmin = doc.GetProperty("user").GetProperty("role_id").GetString() == "role-admin";
+            _perms.Clear();
+            if (doc.TryGetProperty("perms", out var pm))
+                foreach (var pe in pm.EnumerateArray())
+                    _perms.Add(pe.GetProperty("module").GetString() + ":" + pe.GetProperty("action").GetString());
+            ExecLocal("INSERT INTO meta(k,v) VALUES('server',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _server));
+            await SyncAsync();
+            EnterMain("员工链接登录（已绑定本机）");
+        }
+        catch (Exception ex) { LoginMsg.Text = "链接登录失败：" + ex.Message + "。请确认服务器地址可达。"; }
+    }
+    // v0.4.5 新增醒目「新增员工」按钮：清空表单并定位到新建表单
     void OnAddEmployee(object sender, RoutedEventArgs e)
     {
         ShowPage("users");
@@ -1421,7 +1508,7 @@ public partial class MainWindow : Window
     // ---------- v0.3.4 界面复刻：导航与页面 ----------
     static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "tax", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll", "assets", "cashier", "aux", "budget", "contract", "expense", "approval", "dataapi" };
     FrameworkElement PageEl(string key) => (FrameworkElement)FindName("Page" + char.ToUpper(key[0]) + key[1..]);
-    // v0.4.4：页面入口按权限开关限制（未勾选对应模块进不去）
+    // v0.4.5：页面入口按权限开关限制（未勾选对应模块进不去）
     string? PagePermModule(string key) => key switch
     {
         "report" => "reports", "invoice" => "invoices", "tax" => "tax", "stock" => "inventory",
@@ -2287,7 +2374,7 @@ public partial class MainWindow : Window
         if (BtnApprovalStepAdd != null) BtnApprovalStepAdd.IsEnabled = approvalEdit;
         if (BtnApprovalStepRemove != null) BtnApprovalStepRemove.IsEnabled = approvalEdit;
         if (BtnSubmitVoucherApproval != null) BtnSubmitVoucherApproval.IsEnabled = Can("vouchers", "add") || Can("vouchers", "edit");
-        // v0.4.4 权限开关全套：导航入口禁用 + 数据导入/备份/员工/聊天/设置功能拦截
+        // v0.4.5 权限开关全套：导航入口禁用 + 数据导入/备份/员工/聊天/设置功能拦截
         if (NavPanel != null)
             foreach (var child in NavPanel.Children)
                 if (child is RadioButton rb && rb.Tag is string tag)
@@ -3170,7 +3257,7 @@ public partial class MainWindow : Window
     }
     // ----- 员工权限开关 / 数据包 -----
     List<object> PermsFromChecks() => PermPairsFromChecks().Select(p => (object)new { Module = p.m, Action = p.a }).ToList();
-    // v0.4.4 权限开关全套（20 项）：勾选才给对应模块权限，未勾选页面入口禁用+功能拦截；permset:v2 标记区分旧员工默认全开。
+    // v0.4.5 权限开关全套（20 项）：勾选才给对应模块权限，未勾选页面入口禁用+功能拦截；permset:v2 标记区分旧员工默认全开。
     CheckBox[] PermChecks() => new[] { PermVoucherAdd, PermVoucherDelete, PermAudit, PermClose, PermExport, PermBooks,
         PermSubject, PermInvoice, PermTax, PermReport, PermAssets, PermCashier, PermStock, PermPayroll,
         PermBudgetApproval, PermImport, PermBackup, PermUsers, PermChat, PermSettings };
@@ -3249,7 +3336,7 @@ public partial class MainWindow : Window
     }
     async void OnSaveUserPerms(object sender, RoutedEventArgs e)
     {
-        // v0.4.4：保存权限同样不再被「需联网」拦截——自动重连直存服务器，连不上先存本机并排队同步。
+        // v0.4.5：保存权限同样不再被「需联网」拦截——自动重连直存服务器，连不上先存本机并排队同步。
         if (!_isAdmin && !Can("users", "edit")) { MessageBox.Show("仅管理员可设置员工权限。"); return; }
         int i = UsersGrid.SelectedIndex;
         if (i < 0 || i >= _userIds.Count) { MessageBox.Show("请先在员工列表选中一名员工，再改权限开关保存。"); return; }
