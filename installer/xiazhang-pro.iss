@@ -1,11 +1,11 @@
 ; 夏种财务专业版 — Setup.exe 安装向导 (Inno Setup 6)
 ; 由 GitHub Actions windows-latest 构建：先 dotnet publish 服务器/客户端/服务器管理界面到 payload\server（含 XiazhangPro.ServerManager.exe）、payload\client，
 ; 再下载中文语言文件 ChineseSimplified.isl 到 Inno Setup 的 Languages 目录，最后 ISCC 编译本脚本。
-; v0.4.3 新增「使用教程」组件：workflow 先从本仓库 tutorial-assets-v1 Release 下载 10 集横竖双版 MG 教程（20 个 MP4）+中英文档包，
+; v0.4.3 新增「使用教程」组件（v0.4.8 补齐第 11 集）：workflow 先从本仓库 tutorial-assets-v1 Release 下载 11 集横竖双版 MG 教程（22 个 MP4）+中英文档包，
 ; 校验 SHA256 后组装到 payload\tutorial，装到 {app}\使用教程（横屏/竖屏/docs/教程图片/文档教程），桌面与开始菜单建「夏种财务使用教程」快捷方式。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.4.7"
+#define MyAppVersion "0.4.8"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
@@ -49,7 +49,7 @@ Name: "custom"; Description: "自定义安装（自行勾选组件）"; Flags: i
 [Components]
 Name: "server"; Description: "服务器（装在管理员电脑，数据存本机，员工通过局域网连接；含「夏种财务服务器管理」图形界面）"; Types: full serveronly custom
 Name: "client"; Description: "员工版（客户端）（登录记账，断网可离线记账）"; Types: full employee custom
-Name: "tutorial"; Description: "使用教程（MG 动画 10 集横竖双版 + 中英文对照文档 + 文档教程，约 390MB，装后桌面「夏种财务使用教程」打开）"; Types: full serveronly employee custom
+Name: "tutorial"; Description: "使用教程（MG 动画 11 集横竖双版 + 中英文对照文档 + 文档教程，约 430MB，装后桌面「夏种财务使用教程」打开）"; Types: full serveronly employee custom
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式（夏种财务服务器管理 / 启动服务器 / 夏种财务客户端 / 夏种财务使用教程）"; GroupDescription: "附加任务："; Flags: checkedonce
@@ -144,7 +144,7 @@ begin
       '· 管理员电脑：两项都勾（服务器 + 员工版）' + #13#10 +
       '· 员工电脑：只勾「员工版（客户端）」' + #13#10 +
       '· 只当主机的电脑：只勾「服务器」' + #13#10 + #13#10 +
-      '【使用教程】MG 动画 10 集横竖双版 + 中英文对照文档 + 文档教程（约 390MB），默认勾选；' + #13#10 +
+      '【使用教程】MG 动画 11 集横竖双版 + 中英文对照文档 + 文档教程（约 430MB），默认勾选；' + #13#10 +
       '装后双击桌面「夏种财务使用教程」打开教程文件夹，空间紧张的电脑可取消勾选。';
     ChkNoMore := TNewCheckBox.Create(Form);
     ChkNoMore.Parent := Form;
@@ -224,7 +224,7 @@ begin
     if IsComponentSelected('client') then
       Info := Info + '客户端本地库: 客户端\xiazhang-pro-local.db（卸载保留）' + #13#10;
     if IsComponentSelected('tutorial') then
-      Info := Info + '使用教程: 使用教程\（MG 动画 10 集横竖双版 + 中英文对照文档，桌面「夏种财务使用教程」打开）' + #13#10;
+      Info := Info + '使用教程: 使用教程\（MG 动画 11 集横竖双版 + 中英文对照文档，桌面「夏种财务使用教程」打开）' + #13#10;
     Info := Info +
             '初始管理员: hecunzhen（密码与 HTML 版管理员相同）+ admin / admin123，首次登录后请改密码' + #13#10 +
             '作者: 韩晓寒 QQ:710013903' + #13#10;
