@@ -332,10 +332,11 @@ Dictionary<string, object?>? Auth(HttpRequest req)
 bool Can(Dictionary<string, object?> u, string module, string action)
 {
     if ((string?)u["role_id"] == "role-admin") return true;
-    // v0.3.4 员工细粒度权限：该员工设过专属权限则以专属为准，否则用角色权限
-    if (Query("SELECT 1 FROM user_perms WHERE user_id=$u LIMIT 1", ("$u", u["id"])).Count > 0)
+    // v0.4.4 权限开关全套：设过开关（permset:v2 标记）以勾选为准；旧员工无标记默认全开不锁人，
+    // 但员工管理(users)不走默认全开，防借同步造账号提权。
+    if (Query("SELECT 1 FROM user_perms WHERE user_id=$u AND module='permset' AND action='v2'", ("$u", u["id"])).Count > 0)
         return Query("SELECT 1 FROM user_perms WHERE user_id=$u AND module=$m AND action=$a", ("$u", u["id"]), ("$m", module), ("$a", action)).Count > 0;
-    return Query("SELECT 1 FROM role_perms WHERE role_id=$r AND module=$m AND action=$a", ("$r", u["role_id"]), ("$m", module), ("$a", action)).Count > 0;
+    return module != "users";
 }
 bool PeriodLocked(string bookId, string ym) =>
     Query("SELECT 1 FROM periods WHERE book_id=$b AND ym=$y AND locked=1 AND deleted=0", ("$b", bookId), ("$y", ym)).Count > 0;
@@ -353,7 +354,7 @@ double R2(double v) => Math.Round(v, 2);
 object NeedLogin() => new { ok = false, err = "未登录或登录过期" };
 
 app.MapGet("/", () => Results.Content($"<html><meta charset=utf-8><title>夏种财务专业版服务器</title><body style='font-family:sans-serif;padding:40px'><h2>夏种财务专业版 · 服务器运行中 ✅</h2><p>这个地址是给<b>员工客户端程序</b>填的，不用在浏览器里操作。</p><p>请在员工电脑打开 XiazhangPro.Client.exe，服务器地址填本机局域网 IP:{serverPort}（如 http://192.168.1.10:{serverPort}），员工号 hecunzhen 或 admin 登录。</p><p>服务器的启动/停止/端口/备份等管理，请在管理员电脑打开「夏种财务服务器管理」图形界面。</p></body></html>", "text/html"));
-app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.3", port = serverPort }));
+app.MapGet("/api/health", () => Results.Json(new { ok = true, app = "夏种财务专业版服务器", version = "0.4.4", port = serverPort }));
 
 // ---------- 本机管理接口（仅 127.0.0.1 回环，服务器图形管理界面专用；局域网其他电脑访问一律拒绝） ----------
 bool IsLoopback(HttpRequest req)
@@ -862,8 +863,25 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
                 }
                 catch { continue; }
             }
+            // v0.4.4：离线新建员工/改权限排队同步——users 变更可带 perms_json 专属权限一并落库；
+            // 仅管理员（或有 users 编辑权）可推送员工账号，防普通员工借同步造账号/提权；同名账号不同 id 拒绝防覆盖。
+            string? userPermsJson = null;
+            if (ch.Table == "users")
+            {
+                if ((string?)u["role_id"] != "role-admin" && !Can(u, "users", "edit")) continue;
+                if (ch.Fields.TryGetValue("perms_json", out var pj)) { userPermsJson = pj; ch.Fields.Remove("perms_json"); }
+                if (ch.Fields.TryGetValue("role_id", out var roleIn) && roleIn == "role-admin" && (string?)u["role_id"] != "role-admin") continue;
+                if (ch.Fields.TryGetValue("username", out var unIn) && unIn.Trim() != "")
+                {
+                    var dup = Query("SELECT id FROM users WHERE lower(username)=lower($u)", ("$u", unIn.Trim()));
+                    if (dup.Count > 0 && (string?)dup[0]["id"] != ch.Fields.GetValueOrDefault("id", "")) continue;
+                }
+                else if (Query("SELECT id FROM users WHERE id=$id", ("$id", ch.Fields.GetValueOrDefault("id", ""))).Count == 0)
+                    continue; // 只带权限的变更：员工必须已在服务器存在（新建员工的变更带完整字段）
+            }
             var cols = ch.Fields.Keys.Where(k => k.All(c => char.IsLetterOrDigit(c) || c == '_')).ToList();
             // 凭证/模板同步字段白名单：记账/冲销标记只能由服务器专用接口改，推送不能伪造
+            if (ch.Table == "users") cols = cols.Where(k => new[] { "id", "username", "name", "pass_hash", "role_id", "enabled" }.Contains(k)).ToList();
             if (ch.Table == "vouchers") cols = cols.Where(k => new[] { "id", "book_id", "ym", "vno", "vdate", "summary", "status", "maker" }.Contains(k)).ToList();
             if (ch.Table == "voucher_templates") cols = cols.Where(k => new[] { "id", "book_id", "name", "summary", "lines_json", "maker" }.Contains(k)).ToList();
             if (ch.Table == "report_templates") cols = cols.Where(k => new[] { "id", "book_id", "name", "rows_json", "maker" }.Contains(k)).ToList();
@@ -890,6 +908,22 @@ app.MapPost("/api/sync/push", async (HttpRequest req) =>
                       $"ON CONFLICT(id) DO UPDATE SET {string.Join(",", allCols.Where(c => c != "id").Select(c => $"{c}=$" + c))}";
             var ps = allCols.Select(c => ("$" + c, (object?)(c == "version" ? newVer : c == "updated_at" ? Now() : c == "updated_by" ? u["username"] : c == "deleted" ? (ch.Deleted ? 1L : 0L) : ch.Fields.GetValueOrDefault(c)))).ToArray();
             Exec(sql, ps);
+            if (ch.Table == "users" && userPermsJson != null && !ch.Deleted)
+            {
+                try
+                {
+                    using var pjDoc = JsonDocument.Parse(userPermsJson);
+                    Exec("DELETE FROM user_perms WHERE user_id=$u", ("$u", ch.Fields["id"]));
+                    foreach (var pe in pjDoc.RootElement.EnumerateArray())
+                    {
+                        string pm = pe.TryGetProperty("Module", out var pmEl) ? pmEl.GetString() ?? "" : "";
+                        string pa = pe.TryGetProperty("Action", out var paEl) ? paEl.GetString() ?? "" : "";
+                        if (pm != "" && pa != "") Exec("INSERT OR IGNORE INTO user_perms(user_id,module,action) VALUES($u,$m,$a)", ("$u", ch.Fields["id"]), ("$m", pm), ("$a", pa));
+                    }
+                    Log((string)u["username"]!, "同步员工权限", ch.Fields.GetValueOrDefault("username", ch.Fields["id"]));
+                }
+                catch { }
+            }
             if (ch.Table == "vouchers" && ch.Lines != null)
             {
                 Exec("DELETE FROM voucher_lines WHERE voucher_id=$v", ("$v", ch.Fields["id"]));
