@@ -1525,6 +1525,7 @@ public partial class MainWindow : Window
         foreach (var k in PageKeys) PageEl(k).Visibility = k == key ? Visibility.Visible : Visibility.Collapsed;
         foreach (var child in NavPanel.Children)
             if (child is RadioButton rb) rb.IsChecked = (string)rb.Tag == key;
+        NavLocateCurrent();
         if (key == "logs") OnRefreshLogs(this, new RoutedEventArgs());
         if (key == "chat") { _ = RefreshChatAsync(); StartChatTimer(); StartLan(); _ = RefreshWifiStatusAsync(); RefreshLanUi(); }
         if (key == "report") RefreshReports(CurBook());
@@ -1541,6 +1542,25 @@ public partial class MainWindow : Window
         if (key == "expense" || key == "approval") RefreshExpenseApproval(CurBook());
     }
     void OnNav(object sender, RoutedEventArgs e) { if (sender is RadioButton rb) ShowPage((string)rb.Tag); }
+    // v0.4.6 导航栏翻页（Han 2026-12-23，三端一致）：放不下时顶部▲上一页/底部▼下一页，翻 0.85 屏；
+    // 到顶/到底禁用，无溢出隐藏，当前项自动定位；滚轮照常，不干扰点击。
+    void OnNavPageUp(object sender, RoutedEventArgs e) { if (_ready) NavScroll.ScrollToVerticalOffset(Math.Max(0, NavScroll.VerticalOffset - NavScroll.ViewportHeight * 0.85)); }
+    void OnNavPageDown(object sender, RoutedEventArgs e) { if (_ready) NavScroll.ScrollToVerticalOffset(NavScroll.VerticalOffset + NavScroll.ViewportHeight * 0.85); }
+    void OnNavScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!_ready) return;
+        bool overflow = NavScroll.ExtentHeight > NavScroll.ViewportHeight + 4;
+        NavPageUp.Visibility = NavPageDown.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
+        NavPageUp.IsEnabled = NavScroll.VerticalOffset > 2;
+        NavPageDown.IsEnabled = NavScroll.VerticalOffset + NavScroll.ViewportHeight < NavScroll.ExtentHeight - 2;
+    }
+    void OnWindowSizeChanged(object sender, SizeChangedEventArgs e) { if (_ready) NavLocateCurrent(); }
+    void NavLocateCurrent()
+    {
+        if (!_ready) return;
+        foreach (var child in NavPanel.Children)
+            if (child is RadioButton rb && rb.IsChecked == true) { rb.BringIntoView(); break; }
+    }
     void OnQCard(object sender, RoutedEventArgs e) { if (sender is Button b) ShowPage((string)b.Tag); }
     void OnBigPlus(object sender, RoutedEventArgs e) => ShowPage("voucher");
     void OnGoArap(object sender, RoutedEventArgs e) => ShowPage("arap");
