@@ -58,7 +58,58 @@ public partial class MainWindow : Window
     DispatcherTimer? _chatTimer;
     string _chatSince = "";
     List<string> _chatFileIds = new();
-    bool Can(string module, string action) => _isAdmin || _perms.Contains(module + ":" + action);
+    // v0.4.4 权限开关全套：管理员全开；旧员工无 permset:v2 标记默认全开不锁人；设过开关以勾选为准。
+    bool Can(string module, string action) => _isAdmin || _perms.Contains(module + ":" + action) || (module != "users" && !_perms.Contains("permset:v2")); // 员工管理不走旧员工默认全开，防提权
+    // v0.4.4：离线（本地缓存）登录后管理员操作先自动重连服务器（本机 127.0.0.1 优先兜底），
+    // 用登录页保留的账号密码静默重新登录拿令牌；连不上返回原因，调用方走本地保存+排队同步，不再以「需联网」拦截。
+    async Task<(bool ok, string reason)> EnsureOnlineAsync()
+    {
+        if (!string.IsNullOrEmpty(_token)) return (true, "");
+        string pw = "";
+        try { pw = Pw(); } catch { }
+        if (_user == "" || pw == "") return (false, "当前是离线登录且登录密码未保留");
+        var candidates = new List<string>();
+        foreach (var c in new[] { _server, ServerBox.Text.Trim().TrimEnd('/'), "http://127.0.0.1:8866" })
+            if (c != "" && !candidates.Contains(c)) candidates.Add(c);
+        string lastErr = "";
+        foreach (var srv in candidates)
+        {
+            try
+            {
+                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(6));
+                var resp = await _http.PostAsJsonAsync(srv + "/api/login", new { username = _user, password = pw }, cts.Token);
+                var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
+                if (!doc.GetProperty("ok").GetBoolean()) { lastErr = doc.TryGetProperty("err", out var e0) ? e0.GetString() ?? "服务器拒绝登录" : "服务器拒绝登录"; continue; }
+                _server = srv;
+                _token = doc.GetProperty("token").GetString() ?? "";
+                _userId = doc.GetProperty("user").GetProperty("id").GetString()!;
+                _isAdmin = doc.GetProperty("user").GetProperty("role_id").GetString() == "role-admin";
+                _perms.Clear();
+                if (doc.TryGetProperty("perms", out var pm))
+                    foreach (var pe in pm.EnumerateArray())
+                        _perms.Add(pe.GetProperty("module").GetString() + ":" + pe.GetProperty("action").GetString());
+                ExecLocal("INSERT INTO meta(k,v) VALUES('server',$v) ON CONFLICT(k) DO UPDATE SET v=$v", ("$v", _server));
+                return (true, "");
+            }
+            catch (Exception ex) { lastErr = ex.Message; }
+        }
+        return (false, $"连不上服务器（已试 {string.Join("、", candidates)}）：{lastErr}");
+    }
+    // v0.4.4：把员工与专属权限写进本地缓存（列表立即显示、离线可登录、开关立即生效）
+    void SaveUserLocal(string id, string username, string name, string passHash, string roleId, List<(string m, string a)> perms)
+    {
+        ExecLocal("INSERT INTO cache_users(id,username,name,pass_hash,role_id,enabled,version,deleted) VALUES($id,$un,$n,$h,$r,1,1,0) ON CONFLICT(id) DO UPDATE SET username=$un,name=$n,pass_hash=$h,role_id=$r,enabled=1,deleted=0",
+            ("$id", id), ("$un", username), ("$n", name), ("$h", passHash), ("$r", roleId));
+        SavePermsLocal(id, perms);
+    }
+    void SavePermsLocal(string userId, List<(string m, string a)> perms)
+    {
+        ExecLocal("DELETE FROM cache_user_perms WHERE user_id=$u", ("$u", userId));
+        foreach (var (m, a) in perms)
+            ExecLocal("INSERT INTO cache_user_perms(user_id,module,action) VALUES($u,$m,$a)", ("$u", userId), ("$m", m), ("$a", a));
+    }
+    static string PermsJson(List<(string m, string a)> perms) =>
+        JsonSerializer.Serialize(perms.Select(p => new { Module = p.m, Action = p.a }).ToList());
     // 自定义快捷键：按钮标识 -> (组合, 按钮名称, 板块)，存本地 meta 表 custom_shortcuts
     readonly Dictionary<string, (string combo, string name, string page)> _customKeys = new();
     ButtonBase? _lastRightBtn; DateTime _lastRightTime; bool _shortcutDialogOpen;
@@ -337,10 +388,22 @@ public partial class MainWindow : Window
         Upsert("users", "cache_users"); Upsert("books", "cache_books"); Upsert("subjects", "cache_subjects"); Upsert("vouchers", "cache_vouchers"); Upsert("ar_ap_docs", "cache_arap"); Upsert("settlements", "cache_settle"); Upsert("invoices", "cache_invoices"); Upsert("products", "cache_products"); Upsert("stock_moves", "cache_stock"); Upsert("payroll", "cache_payroll"); Upsert("periods", "cache_periods"); Upsert("fixed_assets", "cache_assets"); Upsert("asset_depr", "cache_asset_depr"); Upsert("bank_statements", "cache_bank_stmt"); Upsert("aux_items", "cache_aux_items"); Upsert("voucher_templates", "cache_voucher_templates"); Upsert("report_templates", "cache_report_templates"); Upsert("cashflow_adjustments", "cache_cashflow_adjustments"); Upsert("tax_adjustments", "cache_tax_adjustments"); Upsert("stock_docs", "cache_stock_docs"); Upsert("stock_doc_lines", "cache_stock_doc_lines"); Upsert("stocktakes", "cache_stocktakes"); Upsert("stocktake_lines", "cache_stocktake_lines"); Upsert("stock_settings", "cache_stock_settings"); Upsert("payroll_settings", "cache_payroll_settings"); Upsert("payroll_employees", "cache_payroll_employees"); Upsert("budgets", "cache_budgets"); Upsert("contracts", "cache_contracts"); Upsert("contract_plans", "cache_contract_plans"); Upsert("expense_claims", "cache_expense_claims"); Upsert("expense_lines", "cache_expense_lines"); Upsert("approval_flows", "cache_approval_flows"); Upsert("approval_instances", "cache_approval_instances"); Upsert("approval_records", "cache_approval_records");
         if (data.TryGetProperty("user_perms", out var ups))
         {
+            // v0.4.4：离线新建/改权限还没同步成功的员工，拉取不能把本地专属权限冲掉
+            var pendingPerms = QueryLocal("SELECT user_id, module, action FROM cache_user_perms WHERE user_id IN (SELECT id FROM cache_users)").ToList();
+            var pendingIds = QueryLocal("SELECT payload FROM outbox").Select(r => (string?)r["payload"] ?? "")
+                .Where(p => p.Contains("\"users\"")).ToList();
             ExecLocal("DELETE FROM cache_user_perms");
             foreach (var up in ups.EnumerateArray())
                 ExecLocal("INSERT INTO cache_user_perms(user_id,module,action) VALUES($u,$m,$a)",
                     ("$u", up.GetProperty("user_id").GetString()), ("$m", up.GetProperty("module").GetString()), ("$a", up.GetProperty("action").GetString()));
+            if (pendingIds.Count > 0)
+                foreach (var pp in pendingPerms)
+                {
+                    string uid = (string)pp["user_id"]!;
+                    if (!pendingIds.Any(p => p.Contains(uid))) continue;
+                    if (QueryLocal("SELECT 1 FROM cache_user_perms WHERE user_id=$u AND module=$m AND action=$a", ("$u", uid), ("$m", pp["module"]), ("$a", pp["action"])).Count == 0)
+                        ExecLocal("INSERT INTO cache_user_perms(user_id,module,action) VALUES($u,$m,$a)", ("$u", uid), ("$m", pp["module"]), ("$a", pp["action"]));
+                }
         }
         if (data.TryGetProperty("voucher_lines", out var lines))
         {
@@ -805,6 +868,7 @@ public partial class MainWindow : Window
     }
     async void OnNewBook(object sender, RoutedEventArgs e)
     {
+        if (!Can("books", "add") && !Can("books", "edit")) { MessageBox.Show("无账套管理权限，不能新建/编辑账套（请管理员在「员工」页勾选「账套管理」）。"); return; }
         var name = BookNameBox.Text.Trim(); if (name == "") { MessageBox.Show("请输入公司名称"); return; }
         string tax = BookTaxBox.Text.Trim(), ym = BookYMBox.Text.Trim() is { Length: 7 } y ? y : _curMonth, std = BookStdBox.Text.Trim();
         string taxpayer = ComboText(BookTaxpayerBox) == "一般纳税人" ? "一般纳税人" : "小规模纳税人";
@@ -923,6 +987,7 @@ public partial class MainWindow : Window
     }
     void OnNewVoucher(object sender, RoutedEventArgs e)
     {
+        if (!Can("vouchers", "add")) { MessageBox.Show("管理员未给你开通「凭证录入」权限。"); return; }
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
         if (PeriodLockedLocal(book, _curMonth)) { MessageBox.Show(_curMonth + " 已结账锁定，不能录入凭证。请先由管理员反结账。"); return; }
         var lineRows = new List<(string code, double dr, double cr, string aux, double qty)>();
@@ -1275,28 +1340,74 @@ public partial class MainWindow : Window
     void OnNewPayroll(object sender, RoutedEventArgs e) => SavePayroll(); // 第5批B：个税累计预扣+社保公积金自动计算保存
     async void OnCreateUser(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("新建员工需联网（管理员操作）"); return; }
-        var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create") { Content = JsonContent.Create(new { username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim(), password = NewPassBox.Text.Trim(), role_id = NewRoleBox.Text.Trim() == "管理员" ? "role-admin" : "role-employee" }) };
-        req.Headers.Add("X-Token", _token);
-        var r = await _http.SendAsync(req);
-        string msg; string newId = "";
-        try
+        // v0.4.4 修复：本机/局域网部署新建员工不再被「需联网」拦截——先自动重连服务器直接创建；
+        // 真连不上时先在本机建好（可立即在本机登录、权限开关立即生效）并排队，联网同步后其他电脑可登录。
+        if (!_isAdmin && !Can("users", "add")) { MessageBox.Show("仅管理员可新建员工（当前账号无员工管理权限）。"); return; }
+        string username = NewUserBox.Text.Trim(), name = NewNameBox.Text.Trim();
+        string password = NewPassBox.Text.Trim(); bool defaultPw = password == "";
+        if (defaultPw) password = "123456";
+        string roleId = NewRoleBox.Text.Trim() == "管理员" ? "role-admin" : "role-employee";
+        if (username == "") { MessageBox.Show("请先填写员工账号（登录账号），再点「创建员工」。", "新建员工"); NewUserBox.Focus(); return; }
+        if (name == "") name = username;
+        if (QueryLocal("SELECT id FROM cache_users WHERE lower(username)=lower($u) AND deleted=0", ("$u", username)).Count > 0)
+        { MessageBox.Show($"员工号「{username}」已存在，请换一个账号。", "新建员工"); return; }
+        var perms = PermPairsFromChecks();
+        string localId = Guid.NewGuid().ToString("N");
+        var (online, reason) = await EnsureOnlineAsync();
+        if (online)
         {
-            var d = JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement;
-            if (d.GetProperty("ok").GetBoolean()) { newId = d.GetProperty("id").GetString() ?? ""; msg = "员工已创建，可直接登录记账"; }
-            else msg = "创建失败：" + (d.TryGetProperty("err", out var er) ? er.GetString() : "服务器拒绝");
+            try
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/users/create")
+                { Content = JsonContent.Create(new { username, name, password, role_id = roleId }) };
+                req.Headers.Add("X-Token", _token);
+                var r = await _http.SendAsync(req);
+                var d = JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement;
+                if (d.GetProperty("ok").GetBoolean())
+                {
+                    string newId = d.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? localId : localId;
+                    await PostUserPerms(newId); // 权限开关随新员工一并保存（全不勾也保存，开关为准）
+                    SaveUserLocal(newId, username, name, Hash(password), roleId, perms);
+                    ClearNewUserForm(); RefreshGrids();
+                    MessageBox.Show($"员工「{name}」（账号 {username}）已创建并保存到服务器，可直接在员工电脑登录记账。" +
+                        (defaultPw ? "\n初始密码为默认 123456，请让员工登录后立即修改。" : "") +
+                        "\n权限开关已随员工保存（凭证审核/结账/导出/账套管理按勾选生效）。", "新建员工");
+                    await SyncAsync();
+                    return;
+                }
+                string err = d.TryGetProperty("err", out var er) ? er.GetString() ?? "服务器拒绝" : "服务器拒绝";
+                MessageBox.Show("创建失败：" + err + "\n（如提示员工号已存在，请换账号；其他情况请确认服务器已启动后重试。）", "新建员工");
+                return;
+            }
+            catch (Exception ex) { reason = "连接服务器失败：" + ex.Message; _token = ""; }
         }
-        catch { msg = r.IsSuccessStatusCode ? "员工已创建" : "创建失败（服务器错误）"; }
-        if (newId != "" && (PermAudit.IsChecked == true || PermClose.IsChecked == true || PermExport.IsChecked == true || PermBooks.IsChecked == true))
-        {
-            await PostUserPerms(newId);
-            msg += "，专属权限已保存";
-        }
-        MessageBox.Show(msg);
-        await SyncAsync();
+        // 离线兜底：本机先建 + 排队同步（服务器收到 users 变更时一并落专属权限）
+        SaveUserLocal(localId, username, name, Hash(password), roleId, perms);
+        QueueChange("users", new() { ["id"] = localId, ["username"] = username, ["name"] = name,
+            ["pass_hash"] = Hash(password), ["role_id"] = roleId, ["enabled"] = "1", ["perms_json"] = PermsJson(perms) });
+        ClearNewUserForm(); RefreshGrids();
+        MessageBox.Show($"员工「{name}」（账号 {username}）已在本机创建，权限开关已保存，本机可立即用该账号登录。" +
+            (defaultPw ? "\n初始密码为默认 123456，请让员工登录后立即修改。" : "") +
+            $"\n\n暂时还没同步到服务器，原因：{reason}。\n解决办法：确认服务器电脑已启动「夏种财务服务器管理/启动服务器」、登录页服务器地址正确（如 http://127.0.0.1:8866 或管理员电脑局域网 IP:8866），然后点顶栏「同步」——同步成功后员工即可在其他电脑登录。", "新建员工（本机已建，待同步）");
+    }
+    void ClearNewUserForm()
+    {
+        NewUserBox.Text = ""; NewNameBox.Text = ""; NewPassBox.Text = "";
+        NewRoleBox.SelectedIndex = 0;
+        foreach (var cb in PermChecks()) cb.IsChecked = true; // 新员工默认全开，管理员按需取消勾选
+    }
+    // v0.4.4 新增醒目「新增员工」按钮：清空表单并定位到新建表单
+    void OnAddEmployee(object sender, RoutedEventArgs e)
+    {
+        ShowPage("users");
+        ClearNewUserForm();
+        UsersGrid.SelectedIndex = -1;
+        NewUserBox.Focus();
+        UsersTitle.Text = "新建员工（填写账号/姓名/初始密码，勾好权限开关后点「创建员工」）";
     }
     async void OnBackup(object sender, RoutedEventArgs e)
     {
+        if (!Can("backup", "add")) { MessageBox.Show("管理员未给你开通「备份恢复」权限。"); return; }
         if (string.IsNullOrEmpty(_token)) { MessageBox.Show("备份需联网"); return; }
         var req = new HttpRequestMessage(HttpMethod.Post, _server + "/api/backup");
         req.Headers.Add("X-Token", _token);
@@ -1308,10 +1419,21 @@ public partial class MainWindow : Window
     }
 
     // ---------- v0.3.4 界面复刻：导航与页面 ----------
-    static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "tax", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll", "assets", "cashier", "aux", "budget", "contract", "expense", "approval" };
+    static readonly string[] PageKeys = { "home", "bookset", "voucher", "ledger", "report", "invoice", "tax", "subject", "close", "users", "logs", "chat", "settings", "theme", "help", "arap", "stock", "payroll", "assets", "cashier", "aux", "budget", "contract", "expense", "approval", "dataapi" };
     FrameworkElement PageEl(string key) => (FrameworkElement)FindName("Page" + char.ToUpper(key[0]) + key[1..]);
+    // v0.4.4：页面入口按权限开关限制（未勾选对应模块进不去）
+    string? PagePermModule(string key) => key switch
+    {
+        "report" => "reports", "invoice" => "invoices", "tax" => "tax", "stock" => "inventory",
+        "payroll" => "payroll", "assets" => "assets", "cashier" => "cashier", "budget" => "budget",
+        "contract" => "contract", "expense" => "expense", "approval" => "approval", "dataapi" => "import",
+        "users" => "users", "chat" => "chat", "settings" => "settings", _ => null
+    };
     void ShowPage(string key)
     {
+        var pm = PagePermModule(key);
+        if (pm != null && !Can(pm, "view") && !(pm == "import" && Can("import", "add")) && !(pm == "users" && Can("users", "edit")) && !(pm == "settings" && Can("settings", "edit")))
+        { MessageBox.Show("管理员未给你开通此功能权限，如需使用请联系管理员在「员工」页勾选对应权限开关。"); return; }
         _curPage = key;
         foreach (var k in PageKeys) PageEl(k).Visibility = k == key ? Visibility.Visible : Visibility.Collapsed;
         foreach (var child in NavPanel.Children)
@@ -1375,6 +1497,7 @@ public partial class MainWindow : Window
     { if (sender is Button b) { _selBookId = (string)b.Tag; RefreshGrids(); ShowPage("home"); } }
     void OnEditBook(object sender, RoutedEventArgs e)
     {
+        if (!Can("books", "edit") && !Can("books", "add")) { MessageBox.Show("无账套管理权限，不能编辑账套（请管理员在「员工」页勾选「账套管理」）。"); return; }
         if (sender is not Button b) return;
         var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
         if (rows.Count == 0) return;
@@ -1392,6 +1515,7 @@ public partial class MainWindow : Window
     }
     void OnToggleBook(object sender, RoutedEventArgs e)
     {
+        if (!Can("books", "edit")) { MessageBox.Show("无账套管理权限，不能启用/停用账套（请管理员在「员工」页勾选「账套管理」）。"); return; }
         if (sender is not Button b) return;
         var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
         if (rows.Count == 0) return;
@@ -1402,6 +1526,7 @@ public partial class MainWindow : Window
     }
     void OnDeleteBook(object sender, RoutedEventArgs e)
     {
+        if (!Can("books", "delete")) { MessageBox.Show("无账套管理权限，不能删除账套（请管理员在「员工」页勾选「账套管理」）。"); return; }
         if (sender is not Button b) return;
         var rows = QueryLocal("SELECT company FROM cache_books WHERE id=$id", ("$id", (string)b.Tag));
         if (rows.Count == 0) return;
@@ -1414,6 +1539,7 @@ public partial class MainWindow : Window
     }
     void OnSaveCompany(object sender, RoutedEventArgs e)
     {
+        if (!Can("books", "edit") && !Can("books", "add")) { MessageBox.Show("无账套管理权限，不能修改账套信息（请管理员在「员工」页勾选「账套管理」）。"); return; }
         string cur = CurBook(); if (cur == "") { MessageBox.Show("请先新建账套"); return; }
         var rows = QueryLocal("SELECT * FROM cache_books WHERE id=$id", ("$id", cur));
         if (rows.Count == 0) return;
@@ -1443,6 +1569,7 @@ public partial class MainWindow : Window
     // 整库恢复：上传快照，重启服务器后接管
     async void OnRestore(object sender, RoutedEventArgs e)
     {
+        if (!Can("backup", "edit")) { MessageBox.Show("管理员未给你开通「备份恢复」权限。"); return; }
         if (string.IsNullOrEmpty(_token)) { MessageBox.Show("整库恢复需联网登录（仅管理员）"); return; }
         var dlg = new OpenFileDialog { Filter = "数据库快照 (*.db)|*.db" };
         if (dlg.ShowDialog() != true) return;
@@ -1458,8 +1585,15 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) { MessageBox.Show("整库恢复失败：" + ex.Message); }
     }
+    bool ExportAllowed()
+    {
+        if (Can("export", "add") || Can("export", "view")) return true;
+        MessageBox.Show("无导出权限（请管理员在「员工」页选中你并勾选「导出」开关后保存，重新登录生效）。", "导出受限");
+        return false;
+    }
     void ExportCsv(string title, string[] headers, IEnumerable<string[]> rows)
     {
+        if (!ExportAllowed()) return;
         var dlg = new SaveFileDialog { FileName = title + ".csv", Filter = "CSV 文件 (*.csv)|*.csv" };
         if (dlg.ShowDialog() != true) return;
         var sb = new StringBuilder();
@@ -2076,8 +2210,8 @@ public partial class MainWindow : Window
         if (BtnUnpost != null) BtnUnpost.IsEnabled = _isAdmin;
         if (BtnCloseMonth != null) BtnCloseMonth.IsEnabled = Can("close", "edit");
         if (BtnReopenMonth != null) BtnReopenMonth.IsEnabled = _isAdmin || Can("close", "delete");
-        if (BtnBsExcel != null) BtnBsExcel.IsEnabled = Can("export", "view") || Can("reports", "view");
-        if (BtnPlExcel != null) BtnPlExcel.IsEnabled = Can("export", "view") || Can("reports", "view");
+        if (BtnBsExcel != null) BtnBsExcel.IsEnabled = Can("export", "view") || Can("export", "add");
+        if (BtnPlExcel != null) BtnPlExcel.IsEnabled = Can("export", "view") || Can("export", "add");
         bool repEdit = Can("reports", "add") || Can("reports", "edit");
         if (BtnCfAdjustSave != null) BtnCfAdjustSave.IsEnabled = repEdit;
         if (BtnCfAdjustClear != null) BtnCfAdjustClear.IsEnabled = repEdit;
@@ -2153,6 +2287,21 @@ public partial class MainWindow : Window
         if (BtnApprovalStepAdd != null) BtnApprovalStepAdd.IsEnabled = approvalEdit;
         if (BtnApprovalStepRemove != null) BtnApprovalStepRemove.IsEnabled = approvalEdit;
         if (BtnSubmitVoucherApproval != null) BtnSubmitVoucherApproval.IsEnabled = Can("vouchers", "add") || Can("vouchers", "edit");
+        // v0.4.4 权限开关全套：导航入口禁用 + 数据导入/备份/员工/聊天/设置功能拦截
+        if (NavPanel != null)
+            foreach (var child in NavPanel.Children)
+                if (child is RadioButton rb && rb.Tag is string tag)
+                {
+                    var pm = PagePermModule(tag);
+                    rb.IsEnabled = pm == null || Can(pm, "view") || (pm == "import" && Can("import", "add"))
+                        || (pm == "users" && Can("users", "edit")) || (pm == "settings" && Can("settings", "edit"));
+                }
+        bool canImport = Can("import", "add");
+        if (BtnImportVouchers != null) BtnImportVouchers.IsEnabled = BtnImportVouchers.IsEnabled && canImport;
+        if (BtnImportEInvoice != null) BtnImportEInvoice.IsEnabled = BtnImportEInvoice.IsEnabled && canImport;
+        if (BtnImportStatement != null) BtnImportStatement.IsEnabled = BtnImportStatement.IsEnabled && canImport;
+        if (BtnImportCheckCsv != null) BtnImportCheckCsv.IsEnabled = BtnImportCheckCsv.IsEnabled && canImport;
+        if (BtnSaveSubject != null) BtnSaveSubject.IsEnabled = Can("subjects", "edit");
     }
     // ----- 报表：资产负债表（会小企01）/ 利润表（会小企02） -----
     (List<string[]> rows, double assets, double liabEq) BuildBs(string book)
@@ -2222,6 +2371,7 @@ public partial class MainWindow : Window
     }
     void ExportExcel(string title, string[] headers, List<string[]> rows)
     {
+        if (!ExportAllowed()) return;
         var dlg = new SaveFileDialog { FileName = title + ".xls", Filter = "Excel 文件 (*.xls)|*.xls" };
         if (dlg.ShowDialog() != true) return;
         var sb = new StringBuilder();
@@ -2828,7 +2978,11 @@ public partial class MainWindow : Window
     async Task PeriodApi(string path, string confirmText)
     {
         var book = CurBook(); if (book == "") { MessageBox.Show("请先新建账套"); return; }
-        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("结账/反结账需联网（服务器权威操作）"); return; }
+        bool reopen = path.Contains("reopen");
+        if (reopen ? !(_isAdmin || Can("close", "delete")) : !Can("close", "edit"))
+        { MessageBox.Show(reopen ? "无反结账权限（需管理员或「结账」开关）。" : "无结账权限（请管理员在「员工」页勾选「结账」开关）。"); return; }
+        var (online, reason) = await EnsureOnlineAsync();
+        if (!online) { MessageBox.Show($"结账/反结账是服务器权威操作，暂时连不上服务器：{reason}。\n解决办法：确认服务器已启动、登录页服务器地址正确后重试。"); return; }
         if (MessageBox.Show(confirmText, "期末结账", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         try
         {
@@ -3015,22 +3169,45 @@ public partial class MainWindow : Window
         MessageBox.Show("已清空全部业务数据，正在同步到服务器。");
     }
     // ----- 员工权限开关 / 数据包 -----
-    List<object> PermsFromChecks()
+    List<object> PermsFromChecks() => PermPairsFromChecks().Select(p => (object)new { Module = p.m, Action = p.a }).ToList();
+    // v0.4.4 权限开关全套（20 项）：勾选才给对应模块权限，未勾选页面入口禁用+功能拦截；permset:v2 标记区分旧员工默认全开。
+    CheckBox[] PermChecks() => new[] { PermVoucherAdd, PermVoucherDelete, PermAudit, PermClose, PermExport, PermBooks,
+        PermSubject, PermInvoice, PermTax, PermReport, PermAssets, PermCashier, PermStock, PermPayroll,
+        PermBudgetApproval, PermImport, PermBackup, PermUsers, PermChat, PermSettings };
+    List<(string m, string a)> PermPairsFromChecks()
     {
-        var list = new List<object>();
-        void Add(string m, params string[] acts) { foreach (var a in acts) list.Add(new { Module = m, Action = a }); }
-        Add("books", "view"); Add("subjects", "view", "add", "edit");
-        Add("vouchers", "view", "add", "edit"); Add("ledger", "view"); Add("reports", "view");
-        Add("ar_ap", "view", "add", "edit", "print"); Add("invoices", "view", "add", "edit", "print");
-        Add("inventory", "view", "add", "edit"); Add("payroll", "view"); Add("chat", "view", "add"); Add("close", "view");
-        Add("assets", "view", "add", "edit"); Add("cashier", "view", "add", "edit"); Add("aux", "view", "add", "edit");
-        Add("tax", "view", "add", "edit", "print");
-        Add("budget", "view", "add", "edit", "print"); Add("contract", "view", "add", "edit", "print");
-        Add("expense", "view", "add", "edit", "print"); Add("approval", "view", "print");
+        var list = new List<(string m, string a)>();
+        void Add(string m, params string[] acts) { foreach (var a in acts) list.Add((m, a)); }
+        Add("permset", "v2");
+        Add("books", "view"); Add("ledger", "view");
+        Add("ar_ap", "view", "add", "edit", "print"); Add("aux", "view", "add", "edit");
+        Add("vouchers", "view");
+        if (PermVoucherAdd.IsChecked == true) Add("vouchers", "add", "edit");
+        if (PermVoucherDelete.IsChecked == true) Add("vouchers", "delete");
         if (PermAudit.IsChecked == true) Add("vouchers", "audit");
-        if (PermClose.IsChecked == true) Add("close", "edit", "delete");
+        if (PermClose.IsChecked == true) Add("close", "view", "edit", "delete"); else Add("close", "view");
         if (PermExport.IsChecked == true) Add("export", "view", "add");
         if (PermBooks.IsChecked == true) Add("books", "add", "edit", "delete");
+        if (PermSubject.IsChecked == true) Add("subjects", "view", "add", "edit", "delete"); else Add("subjects", "view");
+        if (PermInvoice.IsChecked == true) Add("invoices", "view", "add", "edit", "print", "delete");
+        if (PermTax.IsChecked == true) Add("tax", "view", "add", "edit", "print");
+        if (PermReport.IsChecked == true) Add("reports", "view", "add", "edit", "delete", "print");
+        if (PermAssets.IsChecked == true) Add("assets", "view", "add", "edit", "delete", "print");
+        if (PermCashier.IsChecked == true) Add("cashier", "view", "add", "edit", "delete", "print");
+        if (PermStock.IsChecked == true) Add("inventory", "view", "add", "edit", "audit", "delete", "print");
+        if (PermPayroll.IsChecked == true) Add("payroll", "view", "add", "edit", "audit", "delete", "print");
+        if (PermBudgetApproval.IsChecked == true)
+        {
+            Add("budget", "view", "add", "edit", "delete", "print");
+            Add("contract", "view", "add", "edit", "delete", "print");
+            Add("expense", "view", "add", "edit", "delete", "print");
+            Add("approval", "view", "add", "edit", "print");
+        }
+        if (PermImport.IsChecked == true) Add("import", "view", "add", "edit");
+        if (PermBackup.IsChecked == true) Add("backup", "view", "add", "edit");
+        if (PermUsers.IsChecked == true) Add("users", "view", "add", "edit", "delete");
+        if (PermChat.IsChecked == true) Add("chat", "view", "add", "edit");
+        if (PermSettings.IsChecked == true) Add("settings", "view", "edit");
         return list;
     }
     async Task PostUserPerms(string userId)
@@ -3047,25 +3224,56 @@ public partial class MainWindow : Window
         if (i < 0 || i >= _userIds.Count) return;
         var perms = QueryLocal("SELECT module, action FROM cache_user_perms WHERE user_id=$u", ("$u", _userIds[i]))
             .Select(r => r["module"] + ":" + r["action"]).ToHashSet();
-        PermAudit.IsChecked = perms.Contains("vouchers:audit");
-        PermClose.IsChecked = perms.Contains("close:edit");
-        PermExport.IsChecked = perms.Contains("export:add");
-        PermBooks.IsChecked = perms.Contains("books:edit");
+        bool legacy = !perms.Contains("permset:v2"); // 旧员工无新标记：默认全开显示，保存后按勾选生效
+        bool On(string k) => legacy || perms.Contains(k);
+        PermVoucherAdd.IsChecked = On("vouchers:add");
+        PermVoucherDelete.IsChecked = On("vouchers:delete");
+        PermAudit.IsChecked = On("vouchers:audit");
+        PermClose.IsChecked = On("close:edit");
+        PermExport.IsChecked = On("export:add");
+        PermBooks.IsChecked = On("books:edit");
+        PermSubject.IsChecked = On("subjects:edit");
+        PermInvoice.IsChecked = On("invoices:view");
+        PermTax.IsChecked = On("tax:view");
+        PermReport.IsChecked = On("reports:view");
+        PermAssets.IsChecked = On("assets:view");
+        PermCashier.IsChecked = On("cashier:view");
+        PermStock.IsChecked = On("inventory:view");
+        PermPayroll.IsChecked = On("payroll:view");
+        PermBudgetApproval.IsChecked = On("budget:view");
+        PermImport.IsChecked = On("import:add");
+        PermBackup.IsChecked = On("backup:add");
+        PermUsers.IsChecked = On("users:edit");
+        PermChat.IsChecked = On("chat:view");
+        PermSettings.IsChecked = On("settings:edit");
     }
     async void OnSaveUserPerms(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrEmpty(_token)) { MessageBox.Show("保存权限需联网（管理员操作）"); return; }
+        // v0.4.4：保存权限同样不再被「需联网」拦截——自动重连直存服务器，连不上先存本机并排队同步。
+        if (!_isAdmin && !Can("users", "edit")) { MessageBox.Show("仅管理员可设置员工权限。"); return; }
         int i = UsersGrid.SelectedIndex;
-        if (i < 0 || i >= _userIds.Count) { MessageBox.Show("请先在员工列表选中一名员工"); return; }
-        var u = QueryLocal("SELECT username, role_id FROM cache_users WHERE id=$id", ("$id", _userIds[i]));
-        if (u.Count > 0 && (string?)u[0]["role_id"] == "role-admin") { MessageBox.Show("管理员拥有全部权限，无需设置开关"); return; }
-        try
+        if (i < 0 || i >= _userIds.Count) { MessageBox.Show("请先在员工列表选中一名员工，再改权限开关保存。"); return; }
+        string uid = _userIds[i];
+        var u = QueryLocal("SELECT username, role_id FROM cache_users WHERE id=$id", ("$id", uid));
+        if (u.Count == 0) { MessageBox.Show("所选员工不存在，请刷新员工列表。"); return; }
+        if ((string?)u[0]["role_id"] == "role-admin") { MessageBox.Show("管理员拥有全部权限，无需设置开关"); return; }
+        var perms = PermPairsFromChecks();
+        SavePermsLocal(uid, perms); // 本机立即生效
+        var (online, reason) = await EnsureOnlineAsync();
+        if (online)
         {
-            await PostUserPerms(_userIds[i]);
-            MessageBox.Show($"员工 {u[0]["username"]} 的专属权限已保存，下次登录生效。");
-            await SyncAsync();
+            try
+            {
+                await PostUserPerms(uid);
+                MessageBox.Show($"员工 {u[0]["username"]} 的权限开关已保存到服务器，下次登录生效（20 项权限开关按勾选限制）。");
+                await SyncAsync();
+                return;
+            }
+            catch (Exception ex) { reason = "连接服务器失败：" + ex.Message; _token = ""; }
         }
-        catch (Exception ex) { MessageBox.Show("保存失败：" + ex.Message); }
+        QueueChange("users", new() { ["id"] = uid, ["perms_json"] = PermsJson(perms) });
+        MessageBox.Show($"员工 {u[0]["username"]} 的权限开关已保存在本机并排队同步，下次登录生效。" +
+            $"\n暂时还没同步到服务器，原因：{reason}。\n解决办法：确认服务器已启动、登录页服务器地址正确后点顶栏「同步」即可。", "保存员工权限（本机已存，待同步）");
     }
     async void OnExportUsers(object sender, RoutedEventArgs e)
     {
@@ -3154,6 +3362,7 @@ public partial class MainWindow : Window
     }
     async void OnChatSend(object sender, RoutedEventArgs e)
     {
+        if (!Can("chat", "add")) { MessageBox.Show("管理员未给你开通「聊天文件」权限。"); return; }
         var text = ChatInput.Text.Trim(); if (text == "") return;
         if (string.IsNullOrEmpty(_token)) { MessageBox.Show("发送需联网登录"); return; }
         try
