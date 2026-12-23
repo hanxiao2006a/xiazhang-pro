@@ -1542,7 +1542,7 @@ public partial class MainWindow : Window
         if (key == "expense" || key == "approval") RefreshExpenseApproval(CurBook());
     }
     void OnNav(object sender, RoutedEventArgs e) { if (sender is RadioButton rb) ShowPage((string)rb.Tag); }
-    // v0.4.6 导航栏翻页（Han 2026-12-23，三端一致）：放不下时顶部▲上一页/底部▼下一页，翻 0.85 屏；
+    // v0.4.7 导航栏翻页（Han 2026-12-23 截图，三端一致）：▲上一页移到底部与▼下一页并排（NavPager），翻 0.85 屏；
     // 到顶/到底禁用，无溢出隐藏，当前项自动定位；滚轮照常，不干扰点击。
     void OnNavPageUp(object sender, RoutedEventArgs e) { if (_ready) NavScroll.ScrollToVerticalOffset(Math.Max(0, NavScroll.VerticalOffset - NavScroll.ViewportHeight * 0.85)); }
     void OnNavPageDown(object sender, RoutedEventArgs e) { if (_ready) NavScroll.ScrollToVerticalOffset(NavScroll.VerticalOffset + NavScroll.ViewportHeight * 0.85); }
@@ -1550,7 +1550,7 @@ public partial class MainWindow : Window
     {
         if (!_ready) return;
         bool overflow = NavScroll.ExtentHeight > NavScroll.ViewportHeight + 4;
-        NavPageUp.Visibility = NavPageDown.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
+        NavPager.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
         NavPageUp.IsEnabled = NavScroll.VerticalOffset > 2;
         NavPageDown.IsEnabled = NavScroll.VerticalOffset + NavScroll.ViewportHeight < NavScroll.ExtentHeight - 2;
     }
