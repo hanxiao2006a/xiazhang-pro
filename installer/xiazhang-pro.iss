@@ -5,7 +5,7 @@
 ; 校验 SHA256 后组装到 payload\tutorial，装到 {app}\使用教程（横屏/竖屏/docs/教程图片/文档教程），桌面与开始菜单建「夏种财务使用教程」快捷方式。
 ; 覆盖安装与卸载均保留数据：服务器数据在 {app}\服务器\xiazhang-pro-data，客户端本地库在 {app}\客户端\xiazhang-pro-local.db。
 #define MyAppName "夏种财务专业版"
-#define MyAppVersion "0.4.8"
+#define MyAppVersion "0.9.2"
 #define MyAppPublisher "韩晓寒"
 #define MyAppURL "https://github.com/hanxiao2006a/xiazhang-pro"
 
